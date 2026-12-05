@@ -66,6 +66,45 @@ assert_eq(type(err7) == "string" and err7:find("attempt to get length of a boole
 assert_eq(ok4, false, "cross-lt-error")
 assert_eq(type(err4) == "string" and err4:find("attempt to compare") ~= nil, true, "cross-lt-msg")
 
+local function check_integer_condition(v, expected, name)
+    local equal, reverse, unequal = false, false, false
+    if v == 9007199254740993 then equal = true end
+    if 9007199254740993 == v then reverse = true end
+    if v ~= 9007199254740993 then unequal = true end
+    assert_eq(equal, expected, name .. " eq")
+    assert_eq(reverse, expected, name .. " reverse eq")
+    assert_eq(unequal, not expected, name .. " ne")
+end
+
+check_integer_condition(9007199254740993, true, "exact integer")
+check_integer_condition(9007199254740992, false, "adjacent integer")
+check_integer_condition(9007199254740992.0, false, "rounded float")
+check_integer_condition(nil, false, "nil")
+check_integer_condition(false, false, "boolean")
+check_integer_condition("9007199254740993", false, "string")
+check_integer_condition(0 / 0, false, "nan")
+check_integer_condition(math.huge, false, "infinity")
+local integer_eq_calls = 0
+local integer_eq_table = setmetatable({}, { __eq = function() integer_eq_calls = integer_eq_calls + 1; return true end })
+check_integer_condition(integer_eq_table, false, "table")
+assert_eq(integer_eq_calls, 0, "table versus integer does not invoke __eq")
+local function next_integer_eq_value()
+    integer_eq_calls = integer_eq_calls + 1
+    return 42.0
+end
+local float_match, reverse_match = false, false
+if next_integer_eq_value() == 42 then float_match = true end
+if 42 ~= next_integer_eq_value() then reverse_match = true end
+assert_eq(float_match, true, "equal float")
+assert_eq(reverse_match, false, "reverse unequal float")
+assert_eq(integer_eq_calls, 2, "comparison operand evaluated once")
+local function max_integer_condition(v)
+    if v == 9223372036854775807 then return true end
+    return false
+end
+assert_eq(max_integer_condition(math.maxinteger), true, "maximum integer")
+assert_eq(max_integer_condition(9223372036854775808.0), false, "rounded maximum integer float")
+
 if failures > 0 then
     print(failures .. " test(s) FAILED")
 else

@@ -49,6 +49,50 @@ assert_eq(table_user(rec), "ok", "table_user before numeric_user")
 assert_eq(numeric_user({ fields = 21 }), 42, "numeric_user gets number")
 assert_eq(table_user(rec), "ok", "table_user after numeric_user")
 
+local function hinted_fields(records)
+    local total = 0
+    for i = 1, #records do
+        local item = records[i]
+        total = total + item.x * 2
+    end
+    return total
+end
+local first, second = { x = 2 }, { x = 7 }
+assert_eq(hinted_fields({ first, second, first }), 22, "field hint follows different tables")
+first.x = 11
+for i = 1, 100 do first["key" .. i] = i end
+assert_eq(hinted_fields({ first, second }), 36, "field hint after update and rehash")
+first.x = nil
+setmetatable(first, { __index = function(_, key)
+    collectgarbage("collect")
+    if key == "x" then return 13 end
+end })
+assert_eq(hinted_fields({ first, second }), 40, "deleted field invokes __index after cache hit")
+setmetatable(first, { __index = { x = 17 } })
+assert_eq(hinted_fields({ first }), 34, "field hint observes changed metatable")
+first.x = 19
+assert_eq(hinted_fields({ first }), 38, "field hint sees reinserted field")
+local reuse_ok = true
+for i = 1, 50 do
+    local temporary = { x = i }
+    if hinted_fields({ temporary }) ~= i * 2 then reuse_ok = false end
+    if i % 10 == 0 then collectgarbage("collect") end
+end
+assert_eq(reuse_ok, true, "field hint on recycled tables")
+
+local function long_hinted_fields(records)
+    local total = 0
+    for i = 1, #records do
+        local item = records[i]
+        total = total + item.long_field_name * 2
+    end
+    return total
+end
+local long_record = { long_field_name = 5 }
+assert_eq(long_hinted_fields({ long_record }), 10, "long field hint first read")
+long_record.long_field_name = 12
+assert_eq(long_hinted_fields({ long_record }), 24, "long field hint after mutation")
+
 print("-----")
 print("SUITE :", "numeric field reassign")
 print("PASS  :", passed)

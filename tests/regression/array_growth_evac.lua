@@ -94,6 +94,45 @@ dt[9.0] = 77
 assert_eq(dt[10], 10, "double-key growth: t[10] survives")
 assert_eq(dt[9], 77, "double-key growth: t[9] new value")
 
+local function guarded_writes()
+    local target = {}
+    for i = 1, 20 do target[i] = i end
+    local seen = 0
+    setmetatable(target, { __newindex = function(tbl, key, value)
+        seen = seen + 1
+        rawset(tbl, key, value)
+    end })
+    local keys = { 1, 3, 0, -1, 1.5, 100, math.maxinteger, 3 }
+    local values = { math.maxinteger, false, "zero", "negative", "fraction", "large", "exact" }
+    for i = 1, #keys do
+        local key = keys[i]
+        local value = values[i]
+        target[key] = value
+    end
+    assert_eq(target[1], math.maxinteger, "boxed key preserves exact integer")
+    assert_eq(math.type(target[1]), "integer", "boxed key preserves integer subtype")
+    assert_eq(target[3], nil, "boxed key deletes array slot")
+    assert_eq(target[0], "zero", "zero key fallback")
+    assert_eq(target[-1], "negative", "negative key fallback")
+    assert_eq(target[1.5], "fraction", "fractional key fallback")
+    assert_eq(target[100], "large", "out of bounds key fallback")
+    assert_eq(target[math.maxinteger], "exact", "large integer key fallback")
+    assert_eq(seen, 5, "newindex called only for missing keys")
+    collectgarbage("collect")
+    local objects = { { id = 42 } }
+    local object_keys = { 2 }
+    for i = 1, #object_keys do
+        local key = object_keys[i]
+        local value = objects[i]
+        target[key] = value
+    end
+    objects = nil
+    collectgarbage("collect")
+    assert_eq(target[2].id, 42, "boxed key store preserves GC object")
+end
+
+guarded_writes()
+
 print_summary("REGRESSION_ARRAY_GROWTH_EVAC")
 
 if failed > 0 then os.exit(1) end

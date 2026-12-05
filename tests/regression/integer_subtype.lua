@@ -152,5 +152,28 @@ assert_eq(-math.mininteger, math.mininteger, "unm mininteger wraps (Lua semantic
 assert_eq(math.mininteger // -1, math.mininteger, "minint//-1 wraps (Lua semantics)")
 assert_eq(math.type(math.maxinteger + 1), "integer", "wrap result stays integer")
 
+local function integer_concat_range(first, last)
+    local results = {}
+    for i = first, last do
+        results[#results + 1] = "x" .. i .. ":" .. i .. "y"
+    end
+    return results
+end
+local concat_small = integer_concat_range(-2, 2)
+assert_eq(concat_small[1], "x-2:-2y", "concat negative counter")
+assert_eq(concat_small[2], "x-1:-1y", "concat negative one")
+assert_eq(concat_small[3], "x0:0y", "concat zero")
+assert_eq(concat_small[4], "x1:1y", "concat positive one")
+assert_eq(concat_small[5], "x2:2y", "concat positive counter")
+local concat_max = integer_concat_range(math.maxinteger - 1, math.maxinteger)
+assert_eq(concat_max[1], "x9223372036854775806:9223372036854775806y", "concat maxinteger minus one")
+assert_eq(concat_max[2], "x9223372036854775807:9223372036854775807y", "concat maxinteger")
+local concat_min = integer_concat_range(math.mininteger, math.mininteger + 1)
+assert_eq(concat_min[1], "x-9223372036854775808:-9223372036854775808y", "concat mininteger")
+assert_eq(concat_min[2], "x-9223372036854775807:-9223372036854775807y", "concat mininteger plus one")
+local nul_concat
+for i = 1, 1 do nul_concat = "a\0b" .. i .. "z" end
+assert_eq(nul_concat, "a\0b1z", "concat embedded nul")
+
 print_summary("integer subtype")
 if failed > 0 then error("integer subtype regression failed") end
