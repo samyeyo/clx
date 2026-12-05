@@ -1307,16 +1307,36 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                                 }
                             }
                         }
-                        out << "clx::table_set(L, ";
-                        emit_node(t_node.as.table_access.table);
-                        out << ", ";
-                        emit_node(t_node.as.table_access.key);
-                        out << ", ";
-                        if (v_count > 0)
-                            emit_node(ctx.block_statements[first_v]);
-                        else
-                            out << "clx::LValue()";
-                        out << ");\n";
+                        uint32_t key_idx = t_node.as.table_access.key;
+                        uint32_t value_idx = v_count == 1 ? ctx.block_statements[first_v] : 0xFFFFFFFF;
+                        if (!_hpt.empty() && key_idx < ctx.nodes.size() && value_idx < ctx.nodes.size()
+                            && ctx.nodes[key_idx].type == NodeType::Identifier
+                            && !ctx.nodes[key_idx].as.ident.is_global && !ctx.nodes[key_idx].as.ident.is_captured
+                            && ctx.nodes[value_idx].type == NodeType::Identifier
+                            && !ctx.nodes[value_idx].as.ident.is_global && !ctx.nodes[value_idx].as.ident.is_captured) {
+                            out << "{ clx::LTable* _t = " << _hpt << "; clx::LValue _key = ";
+                            emit_node(key_idx);
+                            out << "; clx::LValue _val = ";
+                            emit_node(value_idx);
+                            out << "; uint64_t _slot = _key.type == clx::ValueType::Int64 ? "
+                                   "static_cast<uint64_t>(_key.val.payload.i64) - 1 : UINT64_MAX; "
+                                   "if (_slot < _t->array_size "
+                                   "&& (_t->array_types[_slot] != clx::ValueType::Nil || !clx::table_has_newindex(L, _t))) [[likely]] { "
+                                   "clx::gc_barrier_table(L, _t, _val); _t->array[_slot] = _val.val; "
+                                   "_t->array_types[_slot] = _val.type; clx::table_hint_on_array_write(_t, _slot, _val.type); "
+                                   "} else clx::table_set(L, clx::LValue(clx::ValueType::Table, _t), _key, _val); }\n";
+                        } else {
+                            out << "clx::table_set(L, ";
+                            emit_node(t_node.as.table_access.table);
+                            out << ", ";
+                            emit_node(key_idx);
+                            out << ", ";
+                            if (v_count > 0)
+                                emit_node(ctx.block_statements[first_v]);
+                            else
+                                out << "clx::LValue()";
+                            out << ");\n";
+                        }
                     }
                 }
             }
