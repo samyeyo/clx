@@ -41,6 +41,7 @@ Hello clx!
 - **Small outputs** — size-friendly builds can create very compact executables.
 - **Cross-platform** — works on Linux, macOS, and Windows.
 - **Extensible** — Compatible with the Lua 5.5 C API: just recompile your existing binary modules and clx links them into the final executable seamlessly — no code changes.
+- **A modern C++ API** — the high level `clx.hpp` layer exposes Lua as ordinary C++ objects with automatic onversions and no stack to manage.
 
 ## Examples built with clx
 
@@ -62,8 +63,7 @@ A Mandelbrot viewer written in Lua and compiled into a standalone native executa
 
 clx is currently in **beta**. It can already compile real Lua applications, and compatibility and performance work continues.
 
-> Compatibility is tracked against the official Lua 5.5.1 test suite: compiled binaries pass all 29 test files, apart from a few assertions that only an interpreter can satisfy.
-
+> **The official Lua 5.5.1 test suite passes.** The suite runs on Linux, macOS and Windows: all 29 test files (except a few checks that only a bytecode interpreter can satisfy).
 ## Requirements
 
 - **Linux**: `g++` or `clang++`
@@ -93,7 +93,7 @@ clx --help                 # see all options
 ```
 
 - **`load()` / `loadfile()` / `dofile()`** run on an embedded Lua engine and are only available when you compile with `--dynamic`. See [Dynamic Lua](./doc/dynamic-lua.md).
-- To write native modules, clx supports both its own **clx C++ API** and the **standard Lua 5.5 C API** (`lua.h`, `lauxlib.h`, `lualib.h`) — existing C modules compile and run unchanged and are linked into the executable with `--modules`. See [Modules](./doc/modules.md) and the [Lua C API](./doc/luacapi.md).
+- To write native modules, clx offers a **high level C++ API** (`clx.hpp`), its low-level **clx C++ API** (`clx.h`) and the **standard Lua 5.5 C API** (`lua.h`, `lauxlib.h`, `lualib.h`) — existing C modules compile and run unchanged and are linked into the executable with `--modules`. See [High Level C++ API](./doc/hl-api.md), [Modules](./doc/modules.md) and the [Lua C API](./doc/luacapi.md).
 
 ## Benchmarks
 
@@ -120,6 +120,7 @@ Detailed guides live in the `doc/` directory:
 - [Dynamic Lua](./doc/dynamic-lua.md)
 - [Compatibility](./doc/compatibility.md)
 - [Modules](./doc/modules.md)
+- [High Level C++ API](./doc/hl-api.md)
 - [Clx C++ API](./doc/clx-api.md)
 - [Lua C API](./doc/luacapi.md)
 - [Migration Guide](./doc/migration-guide.md)
