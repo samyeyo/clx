@@ -192,7 +192,110 @@ void CodeEmitter::emit_swap_idiom(const SwapIdiomMatch &m, uint32_t tag) {
         << " } }\n";
 }
 
-//------------------ try_match_cmp_swap: `if (A[i] OP A[j]) swap` on one hoisted table, same two integer slots on both sides
+//------------------ try_match_two_temp_swap: recognize two local reads followed by their crossed stores.
+bool CodeEmitter::try_match_two_temp_swap(uint32_t block_idx, uint32_t pos, TwoTempSwapMatch &m) {
+    if (block_idx >= ctx.nodes.size() || ctx.nodes[block_idx].type != NodeType::Block)
+        return false;
+    const auto &block = ctx.nodes[block_idx].as.block;
+    if (pos + 3 >= block.count)
+        return false;
+    uint32_t stmts[4];
+    for (uint32_t i = 0; i < 4; ++i) {
+        stmts[i] = ctx.block_statements[block.first_statement + pos + i];
+        if (stmts[i] >= ctx.nodes.size() || state.dead_stmts.count(stmts[i]))
+            return false;
+    }
+    const auto &a = ctx.nodes[stmts[0]];
+    const auto &b = ctx.nodes[stmts[1]];
+    const auto &c = ctx.nodes[stmts[2]];
+    const auto &d = ctx.nodes[stmts[3]];
+    if (a.type != NodeType::LocalDecl || b.type != NodeType::LocalDecl
+        || c.type != NodeType::Assignment || d.type != NodeType::Assignment
+        || a.as.local_decl.ident_count != 1 || a.as.local_decl.value_count != 1
+        || b.as.local_decl.ident_count != 1 || b.as.local_decl.value_count != 1
+        || c.as.assign.target_count != 1 || c.as.assign.value_count != 1
+        || d.as.assign.target_count != 1 || d.as.assign.value_count != 1)
+        return false;
+    uint32_t ids[2] = { ctx.block_statements[a.as.local_decl.first_ident], ctx.block_statements[b.as.local_decl.first_ident] };
+    uint32_t reads[2] = { ctx.block_statements[a.as.local_decl.first_value], ctx.block_statements[b.as.local_decl.first_value] };
+    uint32_t targets[2] = { ctx.block_statements[c.as.assign.first_target], ctx.block_statements[d.as.assign.first_target] };
+    uint32_t values[2] = { ctx.block_statements[c.as.assign.first_value], ctx.block_statements[d.as.assign.first_value] };
+    for (uint32_t i = 0; i < 2; ++i) {
+        if (ids[i] >= ctx.nodes.size() || reads[i] >= ctx.nodes.size() || targets[i] >= ctx.nodes.size()
+            || values[i] >= ctx.nodes.size() || ctx.nodes[ids[i]].type != NodeType::Identifier
+            || ctx.nodes[ids[i]].as.ident.is_global || ctx.nodes[ids[i]].as.ident.is_captured
+            || ctx.nodes[ids[i]].as.ident.attr != Attribute::None
+            || ctx.nodes[reads[i]].type != NodeType::TableAccess || ctx.nodes[targets[i]].type != NodeType::TableAccess
+            || ctx.nodes[values[i]].type != NodeType::Identifier || ctx.nodes[values[i]].as.ident.is_global
+            || ctx.nodes[values[i]].as.ident.is_captured)
+            return false;
+    }
+    auto name = [&](uint32_t id) { return std::string_view(ctx.nodes[id].as.ident.name, ctx.nodes[id].as.ident.length); };
+    if (name(ids[0]) == name(ids[1]) || name(values[0]) != name(ids[1]) || name(values[1]) != name(ids[0]))
+        return false;
+    uint32_t base = ctx.nodes[reads[0]].as.table_access.table;
+    if (base >= ctx.nodes.size() || ctx.nodes[base].type != NodeType::Identifier
+        || ctx.nodes[base].as.ident.is_global || ctx.nodes[base].as.ident.is_captured
+        || hoisted_table_ptr(base).empty() || name(base) == name(ids[0]) || name(base) == name(ids[1]))
+        return false;
+    for (uint32_t i = 0; i < 2; ++i) {
+        uint32_t rb = ctx.nodes[reads[i]].as.table_access.table;
+        uint32_t tb = ctx.nodes[targets[i]].as.table_access.table;
+        uint32_t rk = ctx.nodes[reads[i]].as.table_access.key;
+        uint32_t tk = ctx.nodes[targets[i]].as.table_access.key;
+        if (rb >= ctx.nodes.size() || tb >= ctx.nodes.size() || rk >= ctx.nodes.size() || tk >= ctx.nodes.size()
+            || ctx.nodes[rb].type != NodeType::Identifier || ctx.nodes[tb].type != NodeType::Identifier
+            || ctx.nodes[rb].as.ident.is_global || ctx.nodes[tb].as.ident.is_global
+            || name(rb) != name(base) || name(tb) != name(base)
+            || ctx.nodes[rk].type != NodeType::Identifier || ctx.nodes[rk].as.ident.is_global
+            || ctx.nodes[rk].as.ident.is_captured || name(rk) == name(ids[0]) || name(rk) == name(ids[1])
+            || !same_expr(ctx, rk, tk))
+            return false;
+    }
+    if (count_ident_uses(ctx, block_idx, name(ids[0]), ids[0], values[1]) != 0
+        || count_ident_uses(ctx, block_idx, name(ids[1]), ids[1], values[0]) != 0)
+        return false;
+    for (const auto &node : ctx.nodes) {
+        if (node.type == NodeType::RepeatStatement && node.as.repeat_stmt.body_block == block_idx
+            && (count_ident_uses(ctx, node.as.repeat_stmt.condition, name(ids[0]), ids[0], values[1]) != 0
+                || count_ident_uses(ctx, node.as.repeat_stmt.condition, name(ids[1]), ids[1], values[0]) != 0))
+            return false;
+    }
+    m.table_ident = base;
+    m.key_a = ctx.nodes[reads[0]].as.table_access.key;
+    m.key_b = ctx.nodes[reads[1]].as.table_access.key;
+    return true;
+}
+
+//------------------ emit_two_temp_swap: exchange present slots, otherwise preserve the original operation order.
+void CodeEmitter::emit_two_temp_swap(const TwoTempSwapMatch &m, uint32_t tag) {
+    const std::string s = std::to_string(tag);
+    out << "{ clx::LTable* _tw" << s << " = " << hoisted_table_ptr(m.table_ident) << "; clx::LValue _ka" << s << " = ";
+    emit_node(m.key_a);
+    out << "; clx::LValue _kb" << s << " = ";
+    emit_node(m.key_b);
+    out << "; uint64_t _ia" << s << " = _ka" << s << ".type == clx::ValueType::Int64 ? static_cast<uint64_t>(_ka" << s
+        << ".val.payload.i64) - 1 : UINT64_MAX; uint64_t _ib" << s
+        << " = _kb" << s << ".type == clx::ValueType::Int64 ? static_cast<uint64_t>(_kb" << s
+        << ".val.payload.i64) - 1 : UINT64_MAX; if (_ia" << s << " < _tw" << s << "->array_size && _ib" << s
+        << " < _tw" << s << "->array_size && _tw" << s << "->array_types[_ia" << s << "] != clx::ValueType::Nil && _tw"
+        << s << "->array_types[_ib" << s << "] != clx::ValueType::Nil) [[likely]] { clx::TValue _va" << s << " = _tw"
+        << s << "->array[_ia" << s << "]; clx::TValue _vb" << s << " = _tw" << s << "->array[_ib" << s
+        << "]; clx::ValueType _ta" << s << " = _tw" << s << "->array_types[_ia" << s << "]; clx::ValueType _tb" << s
+        << " = _tw" << s << "->array_types[_ib" << s << "]; clx::gc_barrier_table(L, _tw" << s << ", _va" << s
+        << ", _ta" << s << "); clx::gc_barrier_table(L, _tw" << s << ", _vb" << s << ", _tb" << s << "); _tw" << s
+        << "->array[_ia" << s << "] = _vb" << s << "; _tw" << s << "->array_types[_ia" << s << "] = _tb" << s
+        << "; _tw" << s << "->array[_ib" << s << "] = _va" << s << "; _tw" << s << "->array_types[_ib" << s
+        << "] = _ta" << s << "; } else { clx::LValue _obj" << s << "(clx::ValueType::Table, _tw" << s
+        << "); size_t _mark" << s << " = _fr.mark(); clx::LValue _va" << s << " = clx::table_get(L, _obj" << s
+        << ", _ka" << s << "); _fr.push(_va" << s << "); clx::LValue _vb" << s << " = clx::table_get(L, _obj" << s
+        << ", _kb" << s << "); _fr.push(_vb" << s << "); clx::table_set(L, _obj" << s << ", _ka" << s << ", _vb" << s
+        << "); clx::table_set(L, _obj" << s << ", _kb" << s << ", _va" << s << "); _fr.restore(_mark" << s << "); } }\n";
+}
+
+//------------------ try_match_cmp_swap: true for `if (A[i] OP A[j]) swap-idiom` with OP in Lt/Gt/Le/Ge,
+//------------------ both sides hoisted integer-indexed reads of one table, and the swap covering the same
+//------------------ two slots (key sets must coincide; order is normalized through ord_l/ord_r).
 bool CodeEmitter::try_match_cmp_swap(uint32_t if_idx, CmpSwapMatch &m) {
     if (if_idx >= ctx.nodes.size() || ctx.nodes[if_idx].type != NodeType::IfStatement)
         return false;
@@ -504,7 +607,14 @@ void CodeEmitter::emitBlock(const ASTNode &node, uint32_t node_idx, DeferredBloc
             continue;
         const auto &stmt = ctx.nodes[stmt_idx];
 
-        //------------------ array swap fusion: `local x = A[i]; A[j] = A[k]; A[l] = x` becomes one raw exchange
+        //------------------ array swap fusion: `local x = A[i]; A[j] = A[k]; A[l] = x` becomes one raw exchange,
+        //------------------ dropping the boxed temp, its frame root and the per-store gap handling.
+        TwoTempSwapMatch _tw;
+        if (try_match_two_temp_swap(node_idx, i, _tw)) {
+            emit_two_temp_swap(_tw, stmt_idx);
+            i += 3;
+            continue;
+        }
         SwapIdiomMatch _sw;
         if (try_match_swap_idiom(node_idx, i, _sw)) {
             emit_swap_idiom(_sw, stmt_idx);
@@ -1383,7 +1493,7 @@ void CodeEmitter::emitReturnStatement(const ASTNode &node, uint32_t node_idx) {
                 out << "    size_t _ssave_ret = _fr.mark();\n";
                 out << "    clx::LValue args_" << last_v_idx << "[" << call_node.as.call_expr.arg_count << "];\n";
                 for (uint32_t a = 0; a < call_node.as.call_expr.arg_count; ++a) {
-                    if (a > 0)
+                    if (a > 0 && arg_may_allocate(ctx, state, ctx.block_statements[call_node.as.call_expr.first_arg + a]))
                         out << "    _fr.push(args_" << last_v_idx << "[" << (a - 1) << "]);\n";
                     out << "    args_" << last_v_idx << "[" << a << "] = ";
                     emit_node(ctx.block_statements[call_node.as.call_expr.first_arg + a]);

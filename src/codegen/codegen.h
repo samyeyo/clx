@@ -163,7 +163,22 @@ private:
     //------------------ emit_swap_idiom: raw two-slot exchange on a hoisted array, generic stores when unproven
     void emit_swap_idiom(const SwapIdiomMatch &m, uint32_t tag);
 
-    //------------------ CmpSwapMatch: an `if (A[i] < A[j]) then swap` guard fused into one bounds/tag proof
+    //------------------ TwoTempSwapMatch: a two-local array exchange eligible for guarded fusion.
+    struct TwoTempSwapMatch {
+        uint32_t table_ident = 0xFFFFFFFF;
+        uint32_t key_a = 0xFFFFFFFF;
+        uint32_t key_b = 0xFFFFFFFF;
+    };
+
+    //------------------ try_match_two_temp_swap: recognize an exchange with two nonescaping local values.
+    bool try_match_two_temp_swap(uint32_t block_idx, uint32_t pos, TwoTempSwapMatch &m);
+
+    //------------------ emit_two_temp_swap: exchange present array slots or perform the original operations.
+    void emit_two_temp_swap(const TwoTempSwapMatch &m, uint32_t tag);
+
+    //------------------ CmpSwapMatch: an `if (A[i] </<=/>/>= A[j])` guard whose then-block is exactly the
+    //------------------ swap idiom on the same two slots. Fusing them evaluates the keys once and proves
+    //------------------ the bounds/tags once for both the compare and the exchange.
     struct CmpSwapMatch {
         uint32_t table_ident = 0xFFFFFFFF;
         uint32_t ord_l = 0xFFFFFFFF;
