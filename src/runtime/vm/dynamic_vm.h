@@ -72,7 +72,7 @@ public:
     void link_proxy(ProxyNode* node);
     void unlink_proxy(ProxyNode* node);
 
-    void mark_proxy_roots(struct LState::GCStack& wl);
+    void mark_proxy_roots(struct LState::GCStack& wl, uint8_t epoch);
 
     //------------------ Bridge list maintenance (keeps clx callables alive)
     void link_bridge(BridgeNode* node);

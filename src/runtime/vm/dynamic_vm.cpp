@@ -559,16 +559,19 @@ void DynamicVM::unlink_bridge(BridgeNode* node)
     node->next = nullptr;
 }
 
-//------------------ DynamicVM::mark_proxy_roots: only an LFLAG_VM_PROXY table is a VMTableProxy; LTables stay plain
-void DynamicVM::mark_proxy_roots(LState::GCStack& wl)
+//------------------ DynamicVM::mark_proxy_roots - walk list into clx GC worklist. A proxied table is
+//------------------ only a VMTableProxy when it carries LFLAG_VM_PROXY: clx tables handed to the VM
+//------------------ (the _G environment wrapper, for one) are wrapped as plain LTables, so casting
+//------------------ those to VMTableProxy reads past the object and marks a garbage clx_underlying.
+void DynamicVM::mark_proxy_roots(LState::GCStack& wl, uint8_t epoch)
 {
     for (BridgeNode* b = bridge_head_; b; b = b->next) {
         NativeBridge* nb = b->bridge;
         if (!nb || !nb->clx_callable.is_gc_obj())
             continue;
         LHeader* ch = nb->clx_callable.as_pointer();
-        if (ch && ch->marked == 0) {
-            ch->marked = 1;
+        if (ch && !gc_is_marked(ch->marked, epoch)) {
+            ch->marked = epoch;
             wl.push(ch);
         }
     }
@@ -577,14 +580,14 @@ void DynamicVM::mark_proxy_roots(LState::GCStack& wl)
         LHeader* h = n->header;
         if (!h)
             continue;
-        if (h->marked == 0) {
-            h->marked = 1;
+        if (!gc_is_marked(h->marked, epoch)) {
+            h->marked = epoch;
             wl.push(h);
         }
         if ((h->flags & LFLAG_VM_PROXY) && h->type == static_cast<uint8_t>(Table)) {
             VMTableProxy* tp = static_cast<VMTableProxy*>(h);
-            if (tp->clx_underlying && tp->clx_underlying->marked == 0) {
-                tp->clx_underlying->marked = 1;
+            if (tp->clx_underlying && !gc_is_marked(tp->clx_underlying->marked, epoch)) {
+                tp->clx_underlying->marked = epoch;
                 wl.push(reinterpret_cast<LHeader*>(tp->clx_underlying));
             }
         }
@@ -597,7 +600,7 @@ void clx_mark_vm_proxies_(LState* clx_L, LState::GCStack& wl)
     DynamicVM* vm = DynamicVM::find(clx_L);
     if (!vm)
         return;
-    vm->mark_proxy_roots(wl);
+    vm->mark_proxy_roots(wl, clx_L->gc_epoch);
 }
 
 //------------------ gc_option_index: the option tables of luaB_collectgarbage, so a bad option is reported by the shim
