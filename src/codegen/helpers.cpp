@@ -36,6 +36,33 @@ bool is_zero_number_literal(const ASTContext &ctx, uint32_t n_idx) {
         || (n.type == NodeType::Integer && n.as.integer.val == 0);
 }
 
+//------------------ arg_may_allocate: an argument whose evaluation can allocate (or run user code, which
+//------------------ can allocate) and therefore needs every earlier argument rooted while it runs
+bool arg_may_allocate(const ASTContext &ctx, const AnalysisState &state, uint32_t n_idx) {
+    if (n_idx == 0xFFFFFFFF || n_idx >= ctx.nodes.size())
+        return true;
+    const auto &n = ctx.nodes[n_idx];
+    switch (n.type) {
+    case NodeType::Number:
+    case NodeType::Integer:
+    case NodeType::TrueLiteral:
+    case NodeType::FalseLiteral:
+    case NodeType::NilLiteral:
+    case NodeType::String:
+        return false;
+    case NodeType::Identifier: {
+        if (n.as.ident.is_global)
+            return true;
+        //------------------ a string-builder local materialises its buffer on read
+        return state.string_builders.count(std::string_view(n.as.ident.name, n.as.ident.length)) > 0;
+    }
+    case NodeType::ParenExpression:
+        return arg_may_allocate(ctx, state, n.as.paren_expr.expr);
+    default:
+        return true;
+    }
+}
+
 //------------------ lookup_builtin: maps "module.func" to its clx:: CFunc symbol name, else nullptr
 const char *lookup_builtin(std::string_view module, std::string_view func) {
     const BuiltinEntry *e = builtin_lookup(module, func);

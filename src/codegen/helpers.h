@@ -18,6 +18,10 @@ namespace clx {
 //------------------ is_zero_number_literal: is a node a numeric literal equal to zero?
 bool is_zero_number_literal(const ASTContext &ctx, uint32_t n_idx);
 
+//------------------ arg_may_allocate: evaluating this argument can allocate or run user code, so earlier
+//------------------ arguments must stay rooted until it finishes; later ones are rooted by the call helper
+bool arg_may_allocate(const ASTContext &ctx, const AnalysisState &state, uint32_t n_idx);
+
 //------------------ collect_string_builder_refs: walk an argument subtree and collect string-builder locals
 void collect_string_builder_refs(
     const ASTContext &ctx, uint32_t n_idx, const std::set<std::string_view> &sb_set, std::set<std::string_view> &out);
