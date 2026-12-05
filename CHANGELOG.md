@@ -6,9 +6,7 @@ The format is loosely based on Keep a Changelog and the project follows Semantic
 
 ---
 
-## [Unreleased]
-
-## [0.6.0] - 2026-11-22
+## [0.6.0] - 2026-12-06
 
 ### Added
 
@@ -21,6 +19,12 @@ The format is loosely based on Keep a Changelog and the project follows Semantic
 * Fast functions no longer raise the stack-overflow error from inside the recursive body.
 * Vendored Lua VM bumped from 5.5.0 to 5.5.1. The tree is byte-identical to the official 5.5.1 source tarball and stays unpatched; `deps/fetch_lua.sh` fetches 5.5.1 by default
 * `tests/lua55/` now holds the official `lua-5.5.1-tests.tar.gz` testsuite. Every spot that cannot run against a compiled clx binary is commented out in place and marked with `-- clx: disabled -- …` so it can be found and restored
+* Garbage collection is cheaper. A collection no longer wipes the marks off every object before it starts: each pass stamps what it reaches with its own generation, so older marks simply stop counting.
+* Table access is cheaper. An array element that is already present is read directly, and a field such as `v.x` remembers where it was found, so a loop over the same records no longer looks the name up again on every iteration. The usual two-variable swap (`local a = t[i]; local b = t[j]; t[i] = b; t[j] = a`) becomes a single exchange instead of four table operations and two temporary values
+* A function call protects its arguments against the collector only when a later argument can actually allocate. A literal, a string or a plain local no longer needs one, so ordinary calls stop paying for the whole argument list
+* Coroutines that yield from a return statement are recycled without unwinding their abandoned body on Windows.
+* The compiler hoists library lookups out of loops for every standard module instead of only a few, and a numeric parameter is no longer kept boxed just because the function it is passed to is not proven numeric yet. Comparing an integer variable against a constant no longer allocates, and converting an integer to a string is done without `snprintf`
+* An array presized from a loop bound can now reach 16 million elements before the hint is ignored, instead of stopping at one million and reallocating
 
 ### Fixed
 
@@ -40,6 +44,7 @@ The format is loosely based on Keep a Changelog and the project follows Semantic
 * A clx callable or table read by a loaded chunk maps to one stable VM proxy (identity and `tostring` agree inside the chunk), and a chunk's `require` answers from the VM's own `package.loaded` first — so `require "debug"` reaches the VM's library — then falls through to clx's `require` with the shared `package.path` and `package.loaded`
 * Values keep their identity in both directions under `--dynamic`: a table or function that comes out of a loaded chunk and is handed back in is the VM's own object again instead of a second copy. Only a copy the compiled side wrote to is synced back, so in-place changes made inside a chunk (`table.sort`) survive the round trip
 * A failed bridged call no longer leaves `top_root` pointing into the abandoned stack frame — the VM unwinds with `longjmp`, skipping the root frames' destructors — so the next collection no longer marks a dead stack
+* Deleting a table field could make later reads ignore `__index`. The deleted key stayed behind in the table's lookup cache and in the array part, so a read returned nothing instead of consulting the metatable. A deleted entry is now treated as absent everywhere: the cache is dropped when its slot is reused, and a cleared array element continues into the hash part and `__index`
 
 ### Tests
 
@@ -47,6 +52,11 @@ The format is loosely based on Keep a Changelog and the project follows Semantic
 * `tests/lua55/run.sh` gives every test an empty pipe on stdin, so the `io.stdin:seek` checks see a non-seekable stream instead of inheriting the terminal
 * Against the official 5.5.1 suite, all 29 tests driven by `all.lua` pass, in both per-file mode and `--all`; `bwcoercion.lua` also passes via `--extra`. The spots that cannot run against a compiled binary are disabled in place with `-- clx: disabled` comments rather than left red: `files.lua`'s `/dev/full` flush and popen/execute entries, `attrib.lua`'s `package.loadlib` and "external strings" blocks, `all.lua`'s `debug.sethook`, and `big.lua`'s trailing `coroutine.yield`
 * `tests/run_via_load.lua` compares `os.execute` results against stock Lua's `true, "exit", 0` shape
+* New regression tests cover coroutine reuse across fibers, arguments surviving a collection during a call, and `__index` after a field is deleted; the array, swap, comparison, integer and numeric-field suites gained cases for the new fast paths
+
+### Benchmarks
+
+* Refreshed Linux, Windows x86-64 and macOS ARM64 tables, with captions that record the toolchain and instruction set actually used, including the portable baseline build under WSL2
 
 ## [0.5.0] - 2026-11-01
 
