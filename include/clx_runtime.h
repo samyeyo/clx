@@ -9,6 +9,7 @@
 #define CLX_RUNTIME_H
 
 #include <cctype>
+#include <charconv>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -204,6 +205,17 @@ struct LHeader {
 static constexpr uint8_t AGE_YOUNG = 0;
 static constexpr uint8_t AGE_SURVIVOR = 1;
 static constexpr uint8_t AGE_OLD = 2;
+
+//------------------ Mark epoch — 'marked' carries the collection that stamped the object instead of a 0/1
+//------------------ flag, so starting a cycle only bumps the epoch and every stale mark stops matching
+//------------------ (no heap-wide clear pass). Bit 7 tags the protected marks the finalizer path makes.
+static constexpr uint8_t GC_MARK_EPOCH_MASK = 0x7F;
+static constexpr uint8_t GC_MARK_PROTECT = 0x80;
+
+//------------------ gc_is_marked — 'mark' was stamped by the collection whose epoch is 'epoch'
+static CLX_INLINE bool gc_is_marked(uint8_t mark, uint8_t epoch) {
+    return (mark & GC_MARK_EPOCH_MASK) == epoch;
+}
 
 static constexpr uint16_t LFLAG_VM_PROXY = 0x01;
 static constexpr uint16_t LFLAG_ARENA = 0x02;
@@ -1653,6 +1665,7 @@ struct LState {
     enum class GCPhase : uint8_t { Idle, Sweeping };
     enum class GCMode : uint8_t { Incremental, Generational };
     GCPhase gc_phase = GCPhase::Idle;
+    uint8_t gc_epoch = 1;
     bool gc_minor_active = false;
     GCMode gc_mode = GCMode::Generational;
     LHeader *gc_sweep_cursor = nullptr;
@@ -1714,6 +1727,14 @@ struct LState {
             return 0;
         }
     }
+
+    //------------------ gc_advance_epoch — open a new collection generation (0 and 128 are never live epochs)
+    CLX_INLINE void gc_advance_epoch() {
+        gc_epoch = (gc_epoch >= GC_MARK_EPOCH_MASK) ? 1 : static_cast<uint8_t>(gc_epoch + 1);
+    }
+
+    //------------------ gc_protect_mark — mark value for objects kept alive only for a pending finalizer
+    CLX_INLINE uint8_t gc_protect_mark() const { return static_cast<uint8_t>(gc_epoch | GC_MARK_PROTECT); }
 
     CLX_INLINE void gc_update_old_bytes(LHeader *h, uint8_t from, uint8_t to) {
         if (h->flags & LFLAG_VM_PROXY)
@@ -3126,6 +3147,13 @@ CLX_INLINE_HOT LValue eq(LState *L, const LValue &a, const LValue &b) {
     return LValue(false);
 }
 
+//------------------ Integer equality without boxing the result
+CLX_INLINE_HOT bool eq_integer(const LValue &a, int64_t b) {
+    if (a.type == ValueType::Int64) [[likely]]
+        return a.val.payload.i64 == b;
+    return a.type == ValueType::Double && int_eq_float(b, a.val.payload.f64);
+}
+
 //------------------ Integer fast equality: compares without boxing a constant operand
 CLX_INLINE_HOT LValue eq(LState *L, const LValue &a, const Integer &b) {
     if (a.type == ValueType::Int64) [[likely]]
@@ -3691,12 +3719,43 @@ CLX_INLINE_HOT LValue table_get(LState *L, const LValue &obj, const LValue &key)
             if (_ic.key_payload == key.val.payload.u64 && _ic.table_ver == ex->hash_version
                 && _ic.entry_idx < ex->hash_size) {
                 HashEntry &_e = ex->entries[_ic.entry_idx];
-                if (_e.ktype != ValueType::Nil)
+                //------------------ a deleted key leaves a tombstone in its slot: the cached entry holds
+                //------------------ no value, so the read must take the slow path and honour __index
+                if (_e.ktype != ValueType::Nil && _e.vtype != ValueType::Nil)
                     return LValue(_e.val, _e.vtype);
             }
         }
     }
     return table_get_slow(L, obj, key);
+}
+
+//------------------ table_get_field_hint: probe a previously seen string-key slot before the generic lookup.
+CLX_INLINE_HOT LValue table_get_field_hint(LState *L, const LValue &obj, const LValue &key, uint32_t &slot) {
+    if (obj.type == ValueType::Table) {
+        LTableExt *ex = static_cast<LTable *>(obj.as_pointer())->ext;
+        if (ex && slot < ex->hash_size) {
+            const HashEntry &entry = ex->entries[slot];
+            if (entry.ktype == ValueType::String && entry.key.payload.u64 == key.val.payload.u64
+                && entry.vtype != ValueType::Nil)
+                return LValue(entry.val, entry.vtype);
+        }
+    }
+    LValue rooted_obj = obj;
+    RootRange root(L, &rooted_obj, 1);
+    LValue result = table_get(L, rooted_obj, key);
+    if (rooted_obj.type == ValueType::Table) {
+        LTableExt *ex = static_cast<LTable *>(rooted_obj.as_pointer())->ext;
+        if (ex && ex->ic) {
+            uint64_t payload = key.val.payload.u64;
+            uint32_t idx = static_cast<uint32_t>(payload ^ (payload >> 17) ^ (payload >> 33)
+                ^ (payload >> 5) ^ (payload >> 11)) % LTABLE_IC_SIZE;
+            const LTableInlineCache &cached = ex->ic[idx];
+            if (cached.key_payload == payload && cached.table_ver == ex->hash_version
+                && cached.entry_idx < ex->hash_size)
+                slot = cached.entry_idx;
+        }
+    }
+    return result;
 }
 
 //------------------ Currently-running state, for write barriers in hot paths that
@@ -3812,8 +3871,13 @@ CLX_INLINE LValue table_get_int(LState *L, const LValue &obj, size_t idx) {
 
     if (obj.type == ValueType::Table) {
         LTable *t = static_cast<LTable *>(obj.as_pointer());
-        if (idx - 1 < t->array_size)
-            return LValue(t->array[idx - 1], t->array_types[idx - 1]);
+        //------------------ a nil array slot is a miss: the value may still come from the hash part or
+        //------------------ from __index (a deleted element must not answer the read by itself)
+        if (idx - 1 < t->array_size) {
+            LValue direct(t->array[idx - 1], t->array_types[idx - 1]);
+            if (direct.type != ValueType::Nil)
+                return direct;
+        }
         LValue result = t->get_value(L, key_val);
         if (result.type != ValueType::Nil)
             return result;
@@ -3842,6 +3906,28 @@ CLX_INLINE LValue table_get_int(LState *L, const LValue &obj, size_t idx) {
     if (index.type == ValueType::Table)
         return table_get(L, index, key_val);
     return LValue();
+}
+
+//------------------ Array-slot read for generated code: a present value is returned directly, a nil
+//------------------ slot continues into the hash part and __index instead of ending the lookup
+CLX_INLINE_HOT LValue table_get_array_slot(LState *L, LTable *t, size_t idx) {
+    if (idx - 1 < t->array_size) {
+        LValue direct(t->array[idx - 1], t->array_types[idx - 1]);
+        if (direct.type != ValueType::Nil)
+            return direct;
+    }
+    return table_get_int(L, LValue(ValueType::Table, t), idx);
+}
+
+//------------------ Array-slot read with the original key kept for the fallback, so a key that is not a
+//------------------ positive integer (a fractional or huge number) is still looked up as itself
+CLX_INLINE_HOT LValue table_get_array_slot(LState *L, LTable *t, size_t idx, const LValue &key) {
+    if (idx - 1 < t->array_size) {
+        LValue direct(t->array[idx - 1], t->array_types[idx - 1]);
+        if (direct.type != ValueType::Nil)
+            return direct;
+    }
+    return table_get(L, LValue(ValueType::Table, t), key);
 }
 
 //------------------ table_has_newindex: the metatable defines __newindex, so an absent key must not take the raw store
