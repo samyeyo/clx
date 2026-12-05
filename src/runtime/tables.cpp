@@ -63,7 +63,9 @@ LValue table_get_slow(LState *L, const LValue &obj, const LValue &key) {
                 if (_ic.key_payload == key.val.payload.u64 && _ic.table_ver == ex->hash_version
                     && _ic.entry_idx < ex->hash_size) {
                     HashEntry &_e = ex->entries[_ic.entry_idx];
-                    if (_e.ktype != ValueType::Nil)
+                    //------------------ a deleted key keeps its slot as a tombstone: the cached hit holds no
+                    //------------------ value, so it must fall through to the __index walk like a miss
+                    if (_e.ktype != ValueType::Nil && _e.vtype != ValueType::Nil)
                         return LValue(_e.val, _e.vtype);
                 }
             }
@@ -215,7 +217,9 @@ LValue LTable::gettable(const LValue &key) {
     auto &_ic = ex->ic[ic_idx];
     if (_ic.key_payload == key.val.payload.u64 && _ic.table_ver == ex->hash_version && _ic.entry_idx < ex->hash_size) {
         HashEntry &_e = ex->entries[_ic.entry_idx];
-        if (_e.ktype != Nil)
+        //------------------ a tombstone (deleted key) holds no value: report the miss so the caller keeps
+        //------------------ probing and, for a metatabled table, still reaches __index
+        if (_e.ktype != Nil && _e.vtype != Nil)
             return LValue(_e.val, _e.vtype);
     }
 
@@ -227,9 +231,13 @@ LValue LTable::gettable(const LValue &key) {
             if (e.key.payload.u64 == HASH_EMPTY)
                 return LValue();
         } else if (lvalue_eq_fast(LValue(e.key, e.ktype), key)) {
-            _ic.key_payload = key.val.payload.u64;
-            _ic.entry_idx = static_cast<uint32_t>(h);
-            _ic.table_ver = ex->hash_version;
+            //------------------ only a live entry is worth caching: a deleted key's slot would make every
+            //------------------ later read take the cached-hit branch only to reject it again
+            if (e.vtype != Nil) {
+                _ic.key_payload = key.val.payload.u64;
+                _ic.entry_idx = static_cast<uint32_t>(h);
+                _ic.table_ver = ex->hash_version;
+            }
             return LValue(e.val, e.vtype);
         }
         h = (h + 1) & mask;
@@ -293,6 +301,7 @@ void LTable::settable(const LValue &key, const LValue &val) {
             if (clx_current_L)
                 clx_current_L->account_delta(hb_grow, table_heap_bytes(this));
             if (ext && ext->hash_size > 0) {
+                bool stale_ic = false;
                 for (size_t i = 0; i < ext->hash_size; ++i) {
                     if (ext->entries[i].ktype == Nil || ext->entries[i].vtype == Nil)
                         continue;
@@ -326,7 +335,12 @@ void LTable::settable(const LValue &key, const LValue &val) {
                     ext->hash_tombs++;
                     if (ext->hash_bitmap)
                         ext->hash_bitmap[i / 64] &= ~(1ULL << (i % 64));
+                    stale_ic = true;
                 }
+                //------------------ the retired slots can be handed to a different key later, so a cache
+                //------------------ entry still naming one of them must not survive (same as the GC clear)
+                if (stale_ic)
+                    ext->hash_version++;
             }
             return;
         }
@@ -367,6 +381,7 @@ void LTable::settable(const LValue &key, const LValue &val) {
                 if (clx_current_L)
                     clx_current_L->account_delta(hb_grow, table_heap_bytes(this));
                 if (ext && ext->hash_size > 0) {
+                    bool stale_ic = false;
                     for (size_t i = 0; i < ext->hash_size; ++i) {
                         if (ext->entries[i].ktype == Nil || ext->entries[i].vtype == Nil)
                             continue;
@@ -400,7 +415,12 @@ void LTable::settable(const LValue &key, const LValue &val) {
                         ext->hash_tombs++;
                         if (ext->hash_bitmap)
                             ext->hash_bitmap[i / 64] &= ~(1ULL << (i % 64));
+                        stale_ic = true;
                     }
+                    //------------------ the retired slots can be handed to a different key later, so a cache
+                    //------------------ entry still naming one of them must not survive (same as the GC clear)
+                    if (stale_ic)
+                        ext->hash_version++;
                 }
                 return;
             }
