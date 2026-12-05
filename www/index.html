@@ -1225,6 +1225,9 @@
             <button class="nav-item" data-section="doc-api" role="tab">
                 <span class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg></span> Clx C++ API
             </button>
+            <button class="nav-item" data-section="doc-hlapi" role="tab">
+                <span class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg></span> High Level API
+            </button>
             <button class="nav-item" data-section="doc-luacapi" role="tab">
                 <span class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg></span> Lua C API
             </button>
@@ -2310,7 +2313,7 @@ utils.help()</div>
 
                 <div class="doc-section">
                     <p>If you want to extend <span class="bright">clx</span> with native C++ code — for example a high-performance library module — this page shows you the API. Everything lives in <span class="inline-code">namespace clx</span> and starts with <span class="inline-code">#include &lt;clx.h&gt;</span>.</p>
-                    <p>One thing sets clx apart from the classic Lua C API: <strong>there is no stack</strong>. You work directly with <span class="inline-code">LValue</span> objects, which is closer to normal C++. That makes the API smaller and less error-prone. If you would rather keep an existing C module written against the standard API, see <a href="#doc-luacapi">Lua C API</a>.</p>
+                    <p>One thing sets clx apart from the classic Lua C API: <strong>there is no stack</strong>. You work directly with <span class="inline-code">LValue</span> objects, which is closer to normal C++. That makes the API smaller and less error-prone. If you would rather keep an existing C module written against the standard API, see <a href="#doc-luacapi">Lua C API</a>. For a higher-level, object-oriented binding on top of this layer, see <a href="#doc-hlapi">High Level API</a>.</p>
                 </div>
 
                 <div class="doc-section">
@@ -2507,6 +2510,530 @@ clx::<span class="fn">type_error</span>(L, 1, <span class="str">"number"</span>,
                 <div class="doc-section">
                     <h3>Porting an existing Lua C module?</h3>
                     <p>The migration guide (<span class="inline-code">doc/migration-guide.md</span>) walks you through converting a module written against the classic Lua C API. If you would rather keep it as C, link it with <span class="inline-code">--modules</span> as described in <a href="#doc-luacapi">Lua C API</a>.</p>
+                </div>
+            </section>
+
+            <!-- ═══ Doc: High level API ═══ -->
+            <section id="doc-hlapi" class="section doc-section" role="tabpanel">
+                <h2>
+                    <span class="section-title-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg></span>
+                    High Level API
+                </h2>
+
+                <div class="doc-section">
+                    <p><span class="inline-code">&lt;clx.hpp&gt;</span> is <span class="bright">clx</span>'s high-level C++ binding: a small, value-semantic object layer built on top of the <a href="#doc-api">Clx C++ API</a>. It lets C++ code handle Lua values the way it handles any other C++ type, while keeping the semantics that make Lua feel like Lua — the two number subtypes, metamethods, multiple return values, coroutines. What you don't get is the tedious part of a virtual machine interface: nothing to push, nothing to pop, no stack indices to remember.</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>A first taste</span></div>
+                        <div class="code-body"><span class="pp">#include "clx.hpp"</span>
+<span class="kw">namespace</span> lua = clx::lua;
+
+lua::State L;                                  <span class="comment">// opens clx and the standard libraries</span>
+
+lua::Table cfg { { <span class="str">"name"</span>, <span class="str">"clx"</span> }, { <span class="str">"debug"</span>, <span class="kw">true</span> }, 1, 2, 3 };
+cfg[<span class="str">"answer"</span>] = 42;
+cfg[<span class="str">"greet"</span>] = [](std::string who) { <span class="kw">return</span> <span class="str">"hello "</span> + who; };
+
+std::string hi = cfg[<span class="str">"greet"</span>](<span class="str">"world"</span>).as&lt;std::string&gt;();
+<span class="kw">for</span> (<span class="kw">auto</span> [key, value] : cfg)
+    L[<span class="str">"print"</span>](key, value);</div>
+                    </div>
+                    <p><span class="inline-code">lua::Value</span> holds any Lua value. <span class="inline-code">lua::Table</span>, <span class="inline-code">lua::String</span>, <span class="inline-code">lua::Function</span>, <span class="inline-code">lua::Thread</span> and <span class="inline-code">lua::UserData</span> are thin typed handles over it, and ordinary C++ types convert to and from Lua values automatically. Most of the time that means you write the code you would have written anyway, and the marshalling disappears into the call.</p>
+                    <p>What follows is a tour of the situations you are likely to meet, not an exhaustive reference. If you want to see the layer underneath, the stack-free C-style API (<span class="inline-code">clx::LValue</span>, <span class="inline-code">clx::get_field</span>, <span class="inline-code">clx::call</span>, ...) is described in the <a href="#doc-api">Clx C++ API</a>; stock Lua C modules are covered by the <a href="#doc-luacapi">Lua C API</a>; and packaging native code as a module is explained under <a href="#doc-modules">Modules</a>. Every member and overload is documented in <span class="inline-code">doc/hl-api.md</span>.</p>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Setup</h3>
+                    <p>The header ships next to <span class="inline-code">clx.h</span>, so a compiler needs only <span class="inline-code">-I &lt;clx include dir&gt;</span> — or the <span class="inline-code">include</span> folder of a source checkout — to find it. It requires C++20.</p>
+                    <p><span class="inline-code">lua::State</span> creates and owns a clx state, and there are three ways to make one:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Include and state</span></div>
+                        <div class="code-body"><span class="pp">#include "clx.hpp"</span>
+
+<span class="kw">namespace</span> lua = clx::lua;
+
+lua::State L;                        <span class="comment">// fresh state, standard libraries loaded</span>
+lua::State L(argc, argv);            <span class="comment">// same, with the host program's command line</span>
+lua::State L(existing);              <span class="comment">// wrap an LState* you already own (not closed)</span></div>
+                    </div>
+                    <p>Most objects in this API take no state argument, which is worth explaining once. The most recently created <span class="inline-code">lua::State</span> (or <span class="inline-code">lua::Scope</span>) becomes the <em>current</em> state, and anything built without an explicit state uses it. That is why <span class="inline-code">lua::Table t;</span> and <span class="inline-code">lua::String("x")</span> can be written without ceremony. Inside a callback the host has already installed the state, so the API looks the same on both sides of the boundary.</p>
+                    <p>Sometimes you do want the raw pointer, either for the low-level API or for a C header that expects an <span class="inline-code">LState*</span>. Ask for it directly; <span class="inline-code">current()</span> reports a missing state as an error, while <span class="inline-code">try_current()</span> hands you <span class="inline-code">nullptr</span> so you can decide what to do:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Raw state and scopes</span></div>
+                        <div class="code-body">clx::LState* raw = L.raw();                    <span class="comment">// for the low-level API or C headers</span>
+clx::LState* cur = lua::State::current();      <span class="comment">// current state, error if there is none</span>
+clx::LState* maybe = lua::State::try_current();<span class="comment">// nullptr when there is none</span>
+
+{
+    lua::Scope scope(L.raw());
+    lua::Table t;       <span class="comment">// built in L</span>
+}</div>
+                    </div>
+                    <p><span class="inline-code">lua::Scope</span> re-installs a state for the length of a block. Module entry points rely on it, and so does host code that has to interleave two states — the block above makes <span class="inline-code">L</span> current again even if something else was current before it.</p>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Values</h3>
+                    <p><span class="inline-code">lua::Value</span> is any Lua value, and it converts implicitly from anything Lua can hold, so the type name rarely has to appear in your code:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Creating values</span></div>
+                        <div class="code-body">lua::Value a = 1;                       <span class="comment">// integer</span>
+lua::Value b = 3.5;                     <span class="comment">// float</span>
+lua::Value c = <span class="str">"text"</span>;                  <span class="comment">// string</span>
+lua::Value d = <span class="kw">true</span>;                    <span class="comment">// boolean</span>
+lua::Value e;                           <span class="comment">// nil</span>
+lua::Value f = std::vector { 1, 2, 3 }; <span class="comment">// table</span>
+lua::Value g = [](<span class="kw">int</span> n) { <span class="kw">return</span> n * 2; };   <span class="comment">// Lua function</span></div>
+                    </div>
+                    <p>To find out what a value actually holds, use the <span class="inline-code">is_*</span> predicates. Truthiness follows Lua exactly — only <span class="inline-code">nil</span> and <span class="inline-code">false</span> are falsey — and you can ask for it either by name or as an explicit <span class="inline-code">bool</span> conversion, whichever reads better at the call site:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Inspecting values</span></div>
+                        <div class="code-body">v.is_nil();  v.is_boolean(); v.is_number(); v.is_integer(); v.is_float();
+v.is_string(); v.is_table(); v.is_function(); v.is_userdata(); v.is_thread();
+
+v.truthy();          <span class="comment">// false only for nil and false</span>
+<span class="kw">if</span> (v) { ... }       <span class="comment">// same, as an explicit bool</span>
+v.type();            <span class="comment">// ValueType::Table, ...</span>
+v.type_name();       <span class="comment">// "table", "integer", "string", ...</span>
+v.size();            <span class="comment">// the # operator (honours __len)</span>
+v.to_string();       <span class="comment">// tostring(v)</span></div>
+                    </div>
+                    <p><span class="inline-code">as&lt;T&gt;()</span> reads a value as a C++ type and raises a Lua error when the type does not match, which is the right behaviour when the type is part of a function's contract. When a value may legitimately be missing or of another type, the API offers three quieter routes instead — an optional, a test, and a default:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Typed reads</span></div>
+                        <div class="code-body"><span class="kw">int</span> n       = v.as&lt;<span class="kw">int</span>&gt;();
+<span class="kw">double</span> d    = v.as&lt;<span class="kw">double</span>&gt;();
+std::string s = v.as&lt;std::string&gt;();
+lua::Table t  = v.as&lt;lua::Table&gt;();          <span class="comment">// Lua error if v is not a table</span>
+
+<span class="kw">if</span> (<span class="kw">auto</span> i = v.get&lt;<span class="kw">int</span>&gt;())                   <span class="comment">// std::optional</span>
+    use(*i);
+<span class="kw">int</span> port = v.value_or(8080);                 <span class="comment">// default when the type doesn't match</span>
+<span class="kw">if</span> (v.is&lt;<span class="kw">int</span>&gt;()) { ... }</div>
+                    </div>
+                    <p>The conversions behind <span class="inline-code">as&lt;T&gt;()</span> are Lua's own: a number is acceptable where a string is expected, and an integral value has to have an exact integer representation. A mismatch raises a Lua error rather than producing a bogus value — the same error a script would see, catchable as <span class="inline-code">lua::Error</span> — so a mistake surfaces where it happened, not three calls later.</p>
+                    <p>One last property worth knowing before you build anything with this API: every object derived from <span class="inline-code">Value</span> registers itself as a GC root while it is alive. A local <span class="inline-code">lua::Table</span> therefore never needs a "keep alive" call or a pin; being in scope is enough.</p>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Indexing</h3>
+                    <p>Indexing a table yields a <strong>proxy</strong>: an lvalue that reads on use and assigns on write. That is what lets a statement look like plain assignment while still honouring <span class="inline-code">__index</span> and <span class="inline-code">__newindex</span> the way Lua does.</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Proxies</span></div>
+                        <div class="code-body">lua::Table t;
+t[<span class="str">"name"</span>] = <span class="str">"clx"</span>;              <span class="comment">// honours __newindex</span>
+<span class="kw">int</span> n = t[<span class="str">"n"</span>];                 <span class="comment">// honours __index</span>
+t[<span class="str">"nested"</span>] = lua::Table {};    <span class="comment">// intermediate tables must exist...</span>
+t[<span class="str">"nested"</span>][<span class="str">"k"</span>] = 5;          <span class="comment">// ...then chained assignment works</span>
+
+t[<span class="str">"k"</span>].exists();                <span class="comment">// true when the read is not nil</span>
+t[<span class="str">"k"</span>].is_nil();
+t[<span class="str">"k"</span>].as&lt;<span class="kw">int</span>&gt;();               <span class="comment">// typed read</span>
+t[<span class="str">"f"</span>](1, 2);                   <span class="comment">// call the stored function (no self)</span>
+t[<span class="str">"obj"</span>].invoke(<span class="str">"run"</span>, 1);      <span class="comment">// t["obj"]:run(1)</span></div>
+                    </div>
+                    <p>Reading a proxy in a context that needs a C++ type converts it, so a proxy can be passed wherever the value itself could be. <span class="inline-code">lua::State::operator[]</span> is the same proxy applied to the globals table, which is why <span class="inline-code">L["print"](x)</span> and <span class="inline-code">L["count"] = 0</span> read the way you would expect them to.</p>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Numbers</h3>
+                    <p><span class="inline-code">lua::Number</span> is a Lua number: either a 64-bit integer or a float. It implements Lua's rules for the two — promotion between subtypes, wrapping integer arithmetic, floor division and floor modulo — and because it never needs a state, all of it is <span class="inline-code">constexpr</span> and usable in plain C++ code that has nothing to do with Lua:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Arithmetic</span></div>
+                        <div class="code-body">lua::Number a = 7, b = 2;
+a + b;                 <span class="comment">// 9   (integer)</span>
+a / b;                 <span class="comment">// 3.5 (Lua: integer / integer is a float)</span>
+a % b;                 <span class="comment">// 1</span>
+lua::idiv(a, b);       <span class="comment">// 3   (`//`)</span>
+lua::pow(a, b);        <span class="comment">// 49  (`^`, always a float)</span>
+a &amp; b; a | b; a ^ b;   <span class="comment">// bitwise, like Lua</span>
+a.floor(); a.ceil(); a.abs(); a.sqrt();</div>
+                    </div>
+                    <p>It also answers questions about itself, without any guessing about which subtype it turned out to be:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Interrogate</span></div>
+                        <div class="code-body">n.is_integer(); n.is_float();
+n.to_double();                 <span class="comment">// always works</span>
+n.to_integer();                <span class="comment">// std::optional&lt;int64_t&gt;</span>
+n.integer();                   <span class="comment">// truncating, never fails</span>
+n.to_string();                 <span class="comment">// "3", "3.5", "1e+100"</span></div>
+                    </div>
+                    <p>Comparison is exact across the two representations — <span class="inline-code">1 == 1.0</span> is true — and <span class="inline-code">operator&lt;=&gt;</span> gives a total order, so a <span class="inline-code">Number</span> can key a <span class="inline-code">std::map</span> or be sorted without a custom comparator. <span class="inline-code">lua::Boolean</span> and <span class="inline-code">lua::nil</span> are the matching tags for the other literal values.</p>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Tables</h3>
+                    <p>Tables are built the way Lua writes them. Positional values and <span class="inline-code">{ key, value }</span> pairs can be mixed in one constructor, in any order, and the result is an ordinary Lua table:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Construction</span></div>
+                        <div class="code-body">lua::Table cfg { { <span class="str">"name"</span>, <span class="str">"clx"</span> }, { <span class="str">"debug"</span>, <span class="kw">true</span> }, <span class="str">"extra"</span> };
+lua::Table empty;
+lua::Table sized(lua::Table::reserve_t {}, 1000);   <span class="comment">// preallocate</span>
+lua::Table from_range(std::vector { 1, 2, 3 });     <span class="comment">// arrays from any C++ range</span>
+lua::Table from_map(std::map&lt;std::string, <span class="kw">int</span>&gt; { { <span class="str">"a"</span>, 1 } });</div>
+                    </div>
+                    <p>The range constructors are <span class="inline-code">explicit</span> on purpose: <span class="inline-code">lua::Table t(vec);</span> is fine, <span class="inline-code">lua::Table t = vec;</span> is not. A silent conversion from a container is rarely obvious to whoever reads the code next.</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Access and mutation</span></div>
+                        <div class="code-body">t.get(<span class="str">"k"</span>);                    <span class="comment">// metamethod aware</span>
+t.set(<span class="str">"k"</span>, 1);
+t.raw_get(<span class="str">"k"</span>);                <span class="comment">// no metamethods</span>
+t.raw_set(<span class="str">"k"</span>, 1);
+t.field&lt;<span class="kw">int</span>&gt;(<span class="str">"port"</span>, 8080);    <span class="comment">// typed read with a default</span>
+t.push_back(v);                <span class="comment">// append at #t + 1</span>
+t.append(range);               <span class="comment">// append every element of a C++ range</span>
+t.raw_size();                  <span class="comment">// #t, raw</span>
+t.empty();
+t.to_vector&lt;<span class="kw">int</span>&gt;();            <span class="comment">// sequence -> std::vector</span>
+t.clone();                     <span class="comment">// shallow copy, keeps the metatable</span></div>
+                    </div>
+                    <p>Iteration is an ordinary range-for loop. The table itself iterates with <span class="inline-code">pairs()</span>, and <span class="inline-code">ipairs()</span> is a method that stops at the first hole:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Iteration</span></div>
+                        <div class="code-body"><span class="kw">for</span> (<span class="kw">auto</span> [key, value] : t)           <span class="comment">// pairs()</span>
+    std::cout &lt;&lt; key.to_string() &lt;&lt; <span class="str">'\n'</span>;
+
+<span class="kw">for</span> (<span class="kw">auto</span> [index, value] : t.ipairs()) <span class="comment">// ipairs(), stops at the first nil</span>
+    std::cout &lt;&lt; index &lt;&lt; <span class="str">'\n'</span>;</div>
+                    </div>
+                    <p>The functions of the <span class="inline-code">table</span> library are available as methods, so there is no module to look up and no function to call with the table as its first argument:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>table library</span></div>
+                        <div class="code-body">t.insert(v);  t.insert(pos, v);  t.remove();  t.remove(pos);
+t.concat(<span class="str">", "</span>);                    <span class="comment">// -> lua::String</span>
+t.sort();  t.sort(comp);           <span class="comment">// comp: any C++ callable returning bool</span>
+t.move(1, 3, 5);                   <span class="comment">// table.move</span>
+t.unpack();                        <span class="comment">// -> Results</span>
+lua::Table packed = lua::Table::pack(1, 2, 3);</div>
+                    </div>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Strings</h3>
+                    <p><span class="inline-code">lua::String</span> builds from anything string-like and behaves like a <span class="inline-code">std::string_view</span> with the whole <span class="inline-code">string</span> library attached. Ask for a view when you only want to look at the bytes; ask for an owning <span class="inline-code">std::string</span> when you need to keep the data beyond the object's lifetime:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Views and searching</span></div>
+                        <div class="code-body">lua::String s = <span class="str">"Hello, world"</span>;
+std::string_view view = s;     <span class="comment">// valid while s lives and is not moved</span>
+s.str();                       <span class="comment">// owning std::string copy</span>
+s.c_str();  s.length();  s.size();  s.empty();
+s.starts_with(<span class="str">"He"</span>);  s.ends_with(<span class="str">"ld"</span>);  s.contains(<span class="str">"wor"</span>);</div>
+                    </div>
+                    <p>The rest of the library works the way you would expect. The pattern functions return <span class="inline-code">Results</span> because they genuinely return more than one value, which is also why <span class="inline-code">gsub</span> can be unpacked into the new string and the replacement count:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>string library</span></div>
+                        <div class="code-body">s.sub(1, 5);        <span class="comment">// "Hello"</span>
+s.upper();  s.lower();  s.reverse();  s.rep(3);  s.rep(3, <span class="str">", "</span>);
+
+std::optional&lt;int64_t&gt; c = s.byte(1);
+lua::Results codes = s.byte(1, 3);
+lua::String ch = lua::String::chr(76, 117, 97);   <span class="comment">// string.char</span>
+lua::String f = lua::String(<span class="str">"%d items"</span>).format(3);
+
+s.find(<span class="str">"world"</span>);                 <span class="comment">// -> Results: start, end, captures</span>
+s.match(<span class="str">"(%a+)"</span>);                <span class="comment">// -> Results: captures</span>
+<span class="kw">for</span> (<span class="kw">auto</span> captures : s.gmatch(<span class="str">"%a+"</span>)) { ... }
+<span class="kw">auto</span> [replaced, count] = s.gsub(<span class="str">"o"</span>, <span class="str">"0"</span>);       <span class="comment">// repl: string, table or callable</span>
+
+lua::String data = lua::String(<span class="str">"i4"</span>).pack(7);     <span class="comment">// string.pack</span>
+lua::Results values = lua::String(<span class="str">"i4"</span>).unpack(data);
+lua::String(<span class="str">"i4"</span>).packsize();                     <span class="comment">// 4</span></div>
+                    </div>
+                    <p>Note that <span class="inline-code">pack</span>, <span class="inline-code">unpack</span> and <span class="inline-code">packsize</span> are methods on the <em>format</em> string rather than on the data, mirroring <span class="inline-code">string.pack</span>, <span class="inline-code">string.unpack</span> and <span class="inline-code">string.packsize</span>. If you write a lot of strings, the literal operator saves the explicit conversion at every call site:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Literal operator</span></div>
+                        <div class="code-body"><span class="kw">using</span> <span class="kw">namespace</span> clx::lua::literals;
+lua::String name = <span class="str">"clx"</span>_s;</div>
+                    </div>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Functions and calls</h3>
+                    <p>Any C++ callable becomes a Lua function: lambdas, function pointers, <span class="inline-code">std::function</span>, and member functions bound through <span class="inline-code">lua::Class</span>. Captures work as they always do, which makes small stateful callbacks easy to pass into script code:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Functions</span></div>
+                        <div class="code-body">lua::Function add = [](<span class="kw">int</span> a, <span class="kw">int</span> b) { <span class="kw">return</span> a + b; };
+lua::Function noisy = [&amp;calls](std::string msg) { ++calls; <span class="kw">return</span> msg; };</div>
+                    </div>
+                    <p>Arguments are converted with the same rules as <span class="inline-code">as&lt;T&gt;()</span>. A missing argument reads as <span class="inline-code">nil</span>, extra arguments are ignored, and a failed conversion raises a Lua error that <span class="inline-code">pcall</span> on the Lua side can catch — so a badly-typed call fails the way Lua code expects it to fail.</p>
+                    <p>What Lua sees as the return value depends on what your C++ function returns:</p>
+                    <div class="doc-table-wrap">
+                        <table class="doc-table doc-table-split">
+                            <thead>
+                                <tr><th>C++ return</th><th>Lua sees</th></tr>
+                            </thead>
+                            <tbody>
+                                <tr><td><span class="inline-code">void</span></td><td>no values</td></tr>
+                                <tr><td>a single value</td><td>one value</td></tr>
+                                <tr><td><span class="inline-code">std::pair</span> / <span class="inline-code">std::tuple</span></td><td>one value per element</td></tr>
+                                <tr><td><span class="inline-code">lua::Results</span></td><td>the listed values</td></tr>
+                                <tr><td><span class="inline-code">clx::MultiValue</span></td><td>passed through untouched</td></tr>
+                                <tr><td>a <span class="inline-code">std::vector</span> / range</td><td>a table</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p>Calling is equally direct. By default you get the first result back, and the other forms let you ask for more — a fixed number of values, all of them, or a protected call that reports failure instead of throwing:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Calling</span></div>
+                        <div class="code-body">lua::Value r = add(2, 3);                  <span class="comment">// first result</span>
+<span class="kw">auto</span> [x, y] = some_fn.call&lt;2&gt;(1);          <span class="comment">// exactly two, padded with nil</span>
+lua::Results all = some_fn.call_multi(1);  <span class="comment">// everything</span>
+lua::PResult safe = some_fn.pcall(1);      <span class="comment">// never throws</span>
+t[<span class="str">"obj"</span>].invoke(<span class="str">"run"</span>, 1);                 <span class="comment">// method call with self</span></div>
+                    </div>
+                    <p><span class="inline-code">Results</span> behaves like a small vector of <span class="inline-code">lua::Value</span>: <span class="inline-code">size()</span>, <span class="inline-code">empty()</span>, <span class="inline-code">operator[]</span> (missing indices read as nil), range-for, and <span class="inline-code">unpack&lt;N&gt;()</span> for structured bindings. It also converts implicitly to the first value's type, so <span class="inline-code">if (s.find("x"))</span> asks whether the pattern matched and <span class="inline-code">std::string w = results;</span> takes the first value as a string. That keeps the common case short without hiding the fact that more values may be waiting inside.</p>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Errors</h3>
+                    <p>A Lua error raised by a call propagates into your C++ code as an exception, so the usual <span class="inline-code">try</span> / <span class="inline-code">catch</span> handles it and ordinary RAII cleanup still runs:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Catching</span></div>
+                        <div class="code-body"><span class="kw">using</span> lua::Error;      <span class="comment">// = clx::LRuntimeException</span>
+
+<span class="kw">try</span> {
+    L[<span class="str">"boom"</span>](1);
+} <span class="kw">catch</span> (<span class="kw">const</span> lua::Error&amp; e) {
+    std::cerr &lt;&lt; e.what() &lt;&lt; <span class="str">'\n'</span>;
+}</div>
+                    </div>
+                    <p>From inside a C++ function exposed to Lua the flow goes the other way: raise an error with <span class="inline-code">lua::error</span> or <span class="inline-code">lua::check</span>. A <span class="inline-code">std::exception</span> thrown by a callback is converted into a Lua error automatically, while a <span class="inline-code">lua::Error</span> passes through unchanged — an error raised deep in the host keeps its message and its type all the way into the script.</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Raising and recovering</span></div>
+                        <div class="code-body">lua::error(<span class="str">"boom "</span> + std::to_string(code));
+lua::check(n &gt; 0, <span class="str">"n must be positive"</span>);
+
+lua::PResult r = L[<span class="str">"boom"</span>].pcall(7);
+<span class="kw">if</span> (!r) {                                  <span class="comment">// or r.ok == false</span>
+    std::cerr &lt;&lt; r.message() &lt;&lt; <span class="str">'\n'</span>;      <span class="comment">// "boom 7"</span>
+}
+lua::Value v = r.value();                  <span class="comment">// first result on success</span>
+lua::Value e = r.error();                  <span class="comment">// error object on failure</span></div>
+                    </div>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Operators</h3>
+                    <p>Operators on <span class="inline-code">lua::Value</span>, <span class="inline-code">lua::Table</span> and <span class="inline-code">lua::String</span> go through the runtime instead of doing raw C++ arithmetic, and that is deliberate. <span class="inline-code">__add</span>, <span class="inline-code">__eq</span>, <span class="inline-code">__lt</span> and their neighbours behave exactly as they do in Lua, and a C++ value on either side is converted before the operator runs:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Operator overloads</span></div>
+                        <div class="code-body">lua::Value sum = lua::Value(1) + 2;
+lua::Value prod = a * b;        <span class="comment">// a, b: any value</span>
+lua::idiv(a, b);  lua::pow(a, b);  lua::concat(a, b);
+a == b;  a &lt; b;  a &lt;= b;  a &gt; b;  a &gt;= b;
+<span class="kw">auto</span> order = a &lt;=&gt; b;           <span class="comment">// std::partial_ordering, for sorting and maps</span></div>
+                    </div>
+                    <p><span class="inline-code">+</span> is arithmetic, with one exception: as soon as either operand is a <span class="inline-code">lua::String</span> it concatenates, and the result is a <span class="inline-code">lua::String</span> too. A single operator therefore covers both cases:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>String concatenation</span></div>
+                        <div class="code-body">lua::String both = lua::String(<span class="str">"x"</span>) + lua::String(<span class="str">"y"</span>);   <span class="comment">// "xy"</span></div>
+                    </div>
+                    <p>Comparing a <span class="inline-code">lua::String</span> with a <span class="inline-code">std::string</span> or a string literal compares the bytes directly, without building a Lua string on the way, so the comparison is cheap and allocates nothing.</p>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Conversions</h3>
+                    <p>These C++ types map onto Lua values and back without any extra code:</p>
+                    <div class="doc-table-wrap">
+                        <table class="doc-table doc-table-split">
+                            <thead>
+                                <tr><th>C++ type</th><th>Lua value</th></tr>
+                            </thead>
+                            <tbody>
+                                <tr><td><span class="inline-code">bool</span>, <span class="inline-code">lua::Boolean</span></td><td>boolean</td></tr>
+                                <tr><td>integral types, <span class="inline-code">std::is_enum</span></td><td>integer</td></tr>
+                                <tr><td>floating-point types</td><td>float</td></tr>
+                                <tr><td><span class="inline-code">lua::Number</span></td><td>number, keeping the subtype</td></tr>
+                                <tr><td><span class="inline-code">std::string</span>, <span class="inline-code">std::string_view</span>, <span class="inline-code">const char*</span></td><td>string</td></tr>
+                                <tr><td><span class="inline-code">std::optional&lt;T&gt;</span></td><td><span class="inline-code">T</span>, or nil when empty</td></tr>
+                                <tr><td>any input range</td><td>array table</td></tr>
+                                <tr><td>a range of <span class="inline-code">std::pair</span></td><td>map-style table</td></tr>
+                                <tr><td><span class="inline-code">std::vector&lt;T&gt;</span></td><td>array table, and back</td></tr>
+                                <tr><td>callables</td><td>function</td></tr>
+                                <tr><td><span class="inline-code">lua::nil</span></td><td>nil</td></tr>
+                                <tr><td><span class="inline-code">Value</span> and its subclasses</td><td>the value itself</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p>Each direction has a name — <span class="inline-code">lua::ToLua&lt;T&gt;</span> and <span class="inline-code">lua::FromLua&lt;T&gt;</span> — which is what a template queries when it needs to know how a type travels. Their entry points are usable on their own as well, for the cases where deduction needs a hand:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Direction helpers</span></div>
+                        <div class="code-body">clx::LValue raw = lua::to_lvalue(L, some_cpp_value);
+lua::Table t = lua::from_lvalue&lt;lua::Table&gt;(L, raw);
+lua::Value v = lua::Value::make(L, some_cpp_value);   <span class="comment">// explicit state, no current state needed</span></div>
+                    </div>
+
+                    <h4>Teaching the API about your own type</h4>
+                    <p>If one of your types has a natural table representation, specialize <span class="inline-code">clx::lua::Convert</span> for it and it starts behaving like a built-in. <span class="inline-code">Vec2</span> is a small enough example to show the whole shape:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Vec2</span></div>
+                        <div class="code-body"><span class="kw">struct</span> Vec2 { <span class="kw">double</span> x = 0, y = 0; };
+
+<span class="kw">template</span>&lt;&gt; <span class="kw">struct</span> clx::lua::Convert&lt;Vec2&gt; {
+    <span class="kw">static</span> clx::LValue to_lua(clx::LState* L, <span class="kw">const</span> Vec2&amp; v)
+    {
+        lua::Table t(L, 2);        <span class="comment">// array part preallocated</span>
+        t.push_back(v.x);
+        t.push_back(v.y);
+        <span class="kw">return</span> t.raw();
+    }
+
+    <span class="kw">static</span> Vec2 from_lua(clx::LState* L, <span class="kw">const</span> clx::LValue&amp; v, <span class="kw">int</span> argn)
+    {
+        lua::Table t = lua::Table::cast(L, v, argn);
+        <span class="kw">return</span> Vec2 { t[1].as&lt;<span class="kw">double</span>&gt;(), t[2].as&lt;<span class="kw">double</span>&gt;() };
+    }
+};</div>
+                    </div>
+                    <p>After that the type works everywhere a built-in does — as an argument, a return value, or a table entry — and none of the functions that use it need to change:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Using Vec2</span></div>
+                        <div class="code-body">L[<span class="str">"vec_len"</span>] = [](Vec2 p) { <span class="kw">return</span> p.x * p.x + p.y * p.y; };
+lua::Value v = Vec2 { 1.5, 2.5 };
+Vec2 back = v.as&lt;Vec2&gt;();</div>
+                    </div>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Userdata: objects and classes</h3>
+                    <p><span class="inline-code">lua::UserData</span> creates a Lua userdata that holds a C++ object, and <span class="inline-code">lua::Class&lt;T&gt;</span> describes how that object looks from Lua. Construction and destruction are handled by the API — <span class="inline-code">__gc</span> is installed automatically for any type whose destructor is not trivial — so you never write a finalizer by hand.</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Binding a class</span></div>
+                        <div class="code-body"><span class="kw">struct</span> Counter {
+    <span class="kw">int</span> n = 0;
+    <span class="kw">explicit</span> Counter(<span class="kw">int</span> start) : n(start) { }
+    <span class="kw">void</span> inc() { ++n; }
+    <span class="kw">int</span> get() <span class="kw">const</span> { <span class="kw">return</span> n; }
+};
+
+lua::Class&lt;Counter&gt;(<span class="str">"Counter"</span>)
+    .constructor&lt;<span class="kw">int</span>&gt;(L.globals(), <span class="str">"new_counter"</span>)      <span class="comment">// Counter.new... as a factory</span>
+    .method(<span class="str">"inc"</span>, &amp;Counter::inc)                      <span class="comment">// c:inc()</span>
+    .method(<span class="str">"get"</span>, &amp;Counter::get)                      <span class="comment">// c:get()</span>
+    .function(<span class="str">"__tostring"</span>, [](<span class="kw">const</span> lua::UserData&amp; self) {
+        <span class="kw">return</span> <span class="str">"Counter("</span> + std::to_string(self.as_ref&lt;Counter&gt;(1).n) + <span class="str">")"</span>;
+    });</div>
+                    </div>
+                    <p>From Lua it looks like an ordinary object with methods:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">lua</span><span>From Lua</span></div>
+                        <div class="code-body"><span class="kw">local</span> c = <span class="fn">new_counter</span>(5)
+c:<span class="fn">inc</span>()
+<span class="fn">print</span>(c:<span class="fn">get</span>())      <span class="comment">--> 6</span>
+<span class="fn">print</span>(c)            <span class="comment">--> Counter(6)</span></div>
+                    </div>
+                    <p><span class="inline-code">method</span> binds a member function, <span class="inline-code">function</span> binds anything under a metatable key (<span class="inline-code">__tostring</span>, <span class="inline-code">__eq</span>, <span class="inline-code">__add</span>, <span class="inline-code">__index</span>, or a plain function), and <span class="inline-code">constructor</span> registers a factory that builds a <span class="inline-code">T</span>.</p>
+                    <p>The name given to <span class="inline-code">Class&lt;T&gt;</span> is stored as <span class="inline-code">__name</span> in the metatable. That is what makes an object without a <span class="inline-code">__tostring</span> print as <span class="inline-code">Counter: 0x...</span> instead of a bare <span class="inline-code">userdata</span>, while <span class="inline-code">type</span> keeps reporting <span class="inline-code">"userdata"</span> as it must. On the C++ side the same object can be created and inspected directly:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>C++ side access</span></div>
+                        <div class="code-body">lua::UserData ud = lua::UserData::create&lt;Counter&gt;(3);   <span class="comment">// standalone object</span>
+Counter* p = ud.get&lt;Counter&gt;();      <span class="comment">// nullptr when it holds something else</span>
+ud.holds&lt;Counter&gt;();
+Counter&amp; c = ud.as_ref&lt;Counter&gt;();   <span class="comment">// raises a Lua error on mismatch</span>
+lua::Class&lt;Counter&gt;(<span class="str">"Counter"</span>).metatable();</div>
+                    </div>
+                    <p>Member functions are called with the object as their first argument, so exceptions raised inside them behave like any other callback. Over-aligned types — those where <span class="inline-code">alignof(T) &gt; alignof(void*)</span> — are rejected at compile time rather than being quietly misaligned at runtime.</p>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Coroutines</h3>
+                    <p><span class="inline-code">lua::Thread</span> wraps a Lua thread, which is all a coroutine is underneath:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Threads</span></div>
+                        <div class="code-body">lua::Function body = []() {
+    <span class="kw">for</span> (<span class="kw">int</span> i = 0; i &lt; 3; ++i)
+        lua::Thread::yield(i);
+    <span class="kw">return</span> 3;
+};
+
+lua::Thread co(body);                 <span class="comment">// suspended, not started</span>
+<span class="kw">while</span> (!co.dead()) {
+    lua::PResult step = co.resume();  <span class="comment">// { ok, yielded values... }</span>
+    <span class="kw">if</span> (!step) {
+        std::cerr &lt;&lt; step.message() &lt;&lt; <span class="str">'\n'</span>;
+        <span class="kw">break</span>;
+    }
+}
+
+co.status();      <span class="comment">// "suspended" | "running" | "normal" | "dead"</span>
+co.suspended();  co.dead();
+co.close();       <span class="comment">// coroutine.close</span>
+lua::Thread::yieldable();</div>
+                    </div>
+                    <p>A coroutine body receives whatever <span class="inline-code">resume</span> passes it, so the first call has to carry the arguments the body expects — <span class="inline-code">resume(1)</span> for a body taking an argument, <span class="inline-code">resume()</span> for one that takes none. <span class="inline-code">lua::Thread::yield</span> is only valid inside a running coroutine.</p>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Writing a native module</h3>
+                    <p>A module is a function that returns a table, exported under the name <span class="inline-code">luaopen_&lt;module&gt;</span> with C linkage. <span class="inline-code">lua::Scope</span> installs the state for the duration of that call, which is why a module never needs a <span class="inline-code">lua::State</span> of its own:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>counter.cpp</span></div>
+                        <div class="code-body"><span class="pp">#include "clx.hpp"</span>
+
+<span class="kw">namespace</span> lua = clx::lua;
+
+<span class="comment">//------------------ Module opener: `clx app.lua --modules counter` looks for this symbol</span>
+<span class="kw">CLX_API</span> clx::LValue <span class="fn">luaopen_counter</span>(clx::LState* L)
+{
+    lua::Scope scope(L);
+    lua::Table module;
+    module[<span class="str">"next"</span>] = [](<span class="kw">int</span> n) { <span class="kw">return</span> n + 1; };
+    <span class="kw">return</span> module.raw();
+}</div>
+                    </div>
+                    <p>Build it like any other C++ object, then hand the archive to clx when you compile the program that requires it:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">sh</span><span>Build and link</span></div>
+                        <div class="code-body"><span class="prompt">$</span> c++ -std=c++20 -O2 -fPIC -I &lt;clx include dir&gt; -c counter.cpp -o counter.o
+<span class="prompt">$</span> ar rcs counter.a counter.o
+
+<span class="prompt">$</span> clx app.lua --modules counter -o app</div>
+                    </div>
+                    <p>Inside <span class="inline-code">app.lua</span>, <span class="inline-code">require "counter"</span> returns the table. See <a href="#doc-modules">Modules</a> for archive naming and search paths.</p>
+                    <p>One thing to avoid: do not instantiate <span class="inline-code">lua::State</span> inside a module. Its constructor calls <span class="inline-code">clx::openlibs</span>, which references every standard library, so a <span class="inline-code">--minimal</span> link fails with undefined <span class="inline-code">clx::luastd_*</span> symbols. A module receives the host state and wraps it with <span class="inline-code">lua::Scope</span>; <span class="inline-code">lua::State</span> belongs to programs, not to modules.</p>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Lifetime and GC rules</h3>
+                    <p>Rooting is automatic, but it is not free. Every <span class="inline-code">lua::Value</span> and every subclass roots what it refers to for as long as it is alive, which is why locals and members are safe between calls. The cost is charged per handle, though, so keep a few long-lived handles rather than creating one for each element you touch.</p>
+                    <p>Lifetimes nest in one direction: an object must be destroyed before the <span class="inline-code">lua::State</span> that created it. Declare the state first, or outermost, and the objects that use it after it — normal C++ destruction order then does the right thing on its own.</p>
+                    <p>Copying mimics Lua rather than C++. Copying a <span class="inline-code">lua::Table</span> copies the handle, not the table, so both copies refer to the same Lua table; call <span class="inline-code">clone()</span> when you really do want a second table.</p>
+                    <p><span class="inline-code">String::view()</span> and <span class="inline-code">c_str()</span> point into the <span class="inline-code">String</span> object itself, because short strings live inline in the handle. Keep the object alive while you use the view, and don't move it in the meantime.</p>
+                    <p>States are separate as well: never pass a value created in one state to another. And calling <span class="inline-code">lua::error</span>, or a conversion that fails, without a current state is a programming error, reported as "no active lua::State".</p>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Output helpers</h3>
+                    <p>Values print and format like their Lua text, which makes debugging output need no helper functions at all:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>Printing</span></div>
+                        <div class="code-body">std::cout &lt;&lt; t &lt;&lt; <span class="str">'\n'</span>;                    <span class="comment">// operator<< on Value / Proxy / Number / nil</span>
+std::string s = std::format(<span class="str">"{}"</span>, t);      <span class="comment">// std::formatter for every Value subclass</span>
+                                           <span class="comment">// and for Number</span></div>
+                    </div>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Pitfalls</h3>
+                    <p>A handful of things surprise people, and most of them come from the API sitting close to both languages at once.</p>
+                    <p>Don't combine <span class="inline-code">using namespace clx;</span> with <span class="inline-code">using namespace clx::lua;</span>. <span class="inline-code">clx::Table</span>, <span class="inline-code">clx::String</span> and the rest are <span class="inline-code">ValueType</span> constants in the low-level namespace, and they collide with the classes that share those names. The alias <span class="inline-code">namespace lua = clx::lua;</span> is the intended style, and it has the side benefit of making it obvious at a glance where a name came from.</p>
+                    <p><span class="inline-code">as&lt;T&gt;()</span> is strict on purpose. When a value may be absent or of another type, use <span class="inline-code">get&lt;T&gt;()</span>, <span class="inline-code">is&lt;T&gt;()</span> or <span class="inline-code">value_or</span> instead of catching the error after the fact. Likewise, <span class="inline-code">Table</span>'s range constructors are <span class="inline-code">explicit</span>, so <span class="inline-code">lua::Table t(vec);</span> compiles and <span class="inline-code">lua::Table t = vec;</span> does not.</p>
+                    <p>Chained assignment, <span class="inline-code">t["a"]["b"] = 1</span>, needs <span class="inline-code">t["a"]</span> to be a table already. The proxy dispatches through whatever value it finds there; it does not create the intermediate table for you.</p>
+                    <p>Finally, keep the boundary in mind. This API is a binding, not an optimizer, and a C++ callback per Lua element is usually slower than the equivalent Lua loop compiled by clx. Batch the work on the C++ side and cross the boundary once.</p>
+                </div>
+
+                <div class="doc-section">
+                    <h3>Binary size</h3>
+                    <p>All of this costs about <strong>6% of the final executable's size</strong>. Compiling the module with <span class="inline-code">-Os</span> removes roughly 40% of that difference; if a few kilobytes matter more to you than the convenience, use the <a href="#doc-api">Clx C++ API</a> directly.</p>
+                </div>
+
+                <div class="doc-section">
+                    <h3>See also</h3>
+                    <ul>
+                        <li><a href="#doc-api">Clx C++ API</a> — the low-level, stack-free layer this is built on</li>
+                        <li><a href="#doc-luacapi">Lua C API</a> — stock Lua 5.5 modules, compiled unchanged</li>
+                        <li><a href="#doc-modules">Modules</a> — packaging and linking native modules</li>
+                        <li><span class="inline-code">doc/hl-api.md</span> — the full reference for every member and overload</li>
+                    </ul>
                 </div>
             </section>
 
