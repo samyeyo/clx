@@ -639,7 +639,7 @@ void CodeEmitter::emitGenericForStatement(const ASTNode &node, uint32_t node_idx
         if (call_node.as.call_expr.arg_count > 0) {
             out << "        clx::LValue args_" << iter_node << "[" << call_node.as.call_expr.arg_count << "];\n";
             for (uint32_t a = 0; a < call_node.as.call_expr.arg_count; ++a) {
-                if (a > 0)
+                if (a > 0 && arg_may_allocate(ctx, state, ctx.block_statements[call_node.as.call_expr.first_arg + a]))
                     out << "        _fr.push(args_" << iter_node << "[" << (a - 1) << "]);\n";
                 out << "        args_" << iter_node << "[" << a << "] = ";
                 emit_node(ctx.block_statements[call_node.as.call_expr.first_arg + a]);
