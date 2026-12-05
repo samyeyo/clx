@@ -264,12 +264,11 @@ void CodeEmitter::emit_native(uint32_t n_idx) {
                             size_t idx = state.string_pool_index.at(fn);
                             if (state.in_multi_impl)
                                 out << "clx::coerce_number(L, ";
-                            out << "clx::table_get(L, ";
+                            out << "([&](){ static thread_local uint32_t _field_hint = UINT32_MAX; return clx::table_get_field_hint(L, ";
                             emit_node(n.as.table_access.table);
-                            if (state.in_multi_impl)
-                                out << ", cstr_[" << idx << "])";
-                            else
-                                out << ", cstr_[" << idx << "]).as_number()";
+                            out << ", cstr_[" << idx << "], _field_hint); }())";
+                            if (!state.in_multi_impl)
+                                out << ".as_number()";
                             if (state.in_multi_impl)
                                 out << ")";
                             return;
@@ -307,9 +306,8 @@ void CodeEmitter::emit_native(uint32_t n_idx) {
                 else
                     out << "return clx::table_get_int(L, _tb" << n_idx << ", _k" << n_idx << ").as_number();";
                 out << " clx::LTable* _t" << n_idx << " = static_cast<clx::LTable*>(_tb" << n_idx
-                    << ".as_pointer()); return (_k" << n_idx << " - 1 < _t" << n_idx << "->array_size) ? clx::LValue(_t" << n_idx
-                    << "->array[_k" << n_idx << " - 1], _t" << n_idx << "->array_types[_k" << n_idx
-                    << " - 1]) : clx::table_get_int(L, _tb" << n_idx << ", _k" << n_idx << "); }())";
+                    << ".as_pointer()); return clx::table_get_array_slot(L, _t" << n_idx << ", _k" << n_idx
+                    << "); }())";
                 if (state.in_multi_impl)
                     out << ")";
                 else
@@ -330,17 +328,10 @@ void CodeEmitter::emit_native(uint32_t n_idx) {
                 else
                     out << "return clx::table_get_int(L, _b" << n_idx << ", _idx" << n_idx << " + 1).as_number();";
                 out << " auto* _t" << n_idx << " = static_cast<clx::LTable*>(_b" << n_idx
-                    << ".as_pointer()); return (_idx" << n_idx << " < _t" << n_idx << "->array_size) ? clx::LValue(_t"
-                    << n_idx << "->array[_idx" << n_idx << "], _t" << n_idx << "->array_types[_idx" << n_idx << "])";
-                if (state.in_multi_impl)
-                    out << " : ";
-                else
-                    out << ".as_number() : ";
-                out << "clx::table_get_int(L, _b" << n_idx;
-                if (state.in_multi_impl)
-                    out << ", _idx" << n_idx << " + 1); }())";
-                else
-                    out << ", _idx" << n_idx << " + 1).as_number(); }())";
+                    << ".as_pointer()); return clx::table_get_array_slot(L, _t" << n_idx << ", _idx" << n_idx << " + 1)";
+                if (!state.in_multi_impl)
+                    out << ".as_number()";
+                out << "; }())";
                 if (state.in_multi_impl)
                     out << ")";
                 return;
@@ -472,6 +463,19 @@ void CodeEmitter::emit_condition(uint32_t c_idx) {
                 emit_native(c.as.bin_op.left);
                 out << ops[op];
                 emit_native(c.as.bin_op.right);
+                return;
+            }
+        }
+        if (op == static_cast<int>(BinaryOp::Eq) || op == static_cast<int>(BinaryOp::Ne)) {
+            uint32_t l = c.as.bin_op.left, r = c.as.bin_op.right;
+            if (ctx.nodes[l].type == NodeType::Integer || ctx.nodes[r].type == NodeType::Integer) {
+                uint32_t constant = ctx.nodes[l].type == NodeType::Integer ? l : r;
+                uint32_t value = constant == l ? r : l;
+                if (op == static_cast<int>(BinaryOp::Ne))
+                    out << "!";
+                out << "clx::eq_integer(";
+                emit_node(value);
+                out << ", static_cast<int64_t>(" << ctx.nodes[constant].as.integer.val << "))";
                 return;
             }
         }
@@ -754,8 +758,7 @@ void CodeEmitter::emitCallExpression(const ASTNode &node, uint32_t node_idx) {
             out << "); if (_m_self.type != clx::ValueType::Table) "
                    "return clx::table_get_int(L, _m_self, _k); clx::LTable* _t = "
                    "static_cast<clx::LTable*>(_m_self.as_pointer()); "
-                   "return (_k - 1 < _t->array_size) ? clx::LValue(_t->array[_k - 1], _t->array_types[_k - 1]) : "
-                   "clx::table_get_int(L, clx::LValue(clx::ValueType::Table, _t), _k); }());\n";
+                   "return clx::table_get_array_slot(L, _t, _k); }());\n";
         } else {
             out << "    _m_func = clx::table_get(L, _m_self, ";
             emit_node(k_idx);
@@ -867,7 +870,7 @@ void CodeEmitter::emitCallExpression(const ASTNode &node, uint32_t node_idx) {
         if (node.as.call_expr.arg_count > 0) {
             out << "    clx::LValue args[" << node.as.call_expr.arg_count << "];\n";
             for (uint32_t i = 0; i < node.as.call_expr.arg_count; ++i) {
-                if (i > 0)
+                if (i > 0 && clx::arg_may_allocate(ctx, state, ctx.block_statements[node.as.call_expr.first_arg + i]))
                     out << "    _fr.push(args[" << (i - 1) << "]);\n";
                 out << "    args[" << i << "] = ";
                 if (is_method_call && i == 0)
@@ -876,7 +879,6 @@ void CodeEmitter::emitCallExpression(const ASTNode &node, uint32_t node_idx) {
                     emit_node(ctx.block_statements[node.as.call_expr.first_arg + i]);
                 out << ";\n";
             }
-            out << "    _fr.push(args[" << (node.as.call_expr.arg_count - 1) << "]);\n";
             bool _sub1 = false;
             bool _subvar = false;
             int64_t _subi = 0;
@@ -1764,10 +1766,9 @@ void CodeEmitter::emitBinaryOp(const ASTNode &node, uint32_t node_idx) {
                         << "; ";
                 } else {
                     if (is_integer_typed_expr(ctx, state, op)) {
-                        out << "_p += std::snprintf(_p, " << (total_str_len + 1)
-                            << " - (_p - _buf), \"%lld\", static_cast<long long>(";
+                        out << "_p = std::to_chars(_p, _buf + " << total_str_len << ", static_cast<int64_t>(";
                         emit_native(op);
-                        out << ")); ";
+                        out << ")).ptr; ";
                     } else {
                         std::string nf = int_flag_expr(op, 1);
                         if (nf != "false") {
@@ -2125,10 +2126,7 @@ void CodeEmitter::emitTableAccess(const ASTNode &node, uint32_t node_idx) {
                 << node_idx << ", _k" << node_idx << "); clx::LTable* _t" << node_idx
                 << " = static_cast<clx::LTable*>(_tb" << node_idx << ".as_pointer());";
         }
-        out << " return (_k" << node_idx << " - 1 < _t" << node_idx << "->array_size) ? clx::LValue(_t" << node_idx
-            << "->array[_k" << node_idx << " - 1], _t" << node_idx << "->array_types[_k" << node_idx
-            << " - 1]) : clx::table_get_int(L, clx::LValue(clx::ValueType::Table, _t" << node_idx << "), _k" << node_idx
-            << "); }())";
+        out << " return clx::table_get_array_slot(L, _t" << node_idx << ", _k" << node_idx << "); }())";
     } else {
         bool key_is_native = false;
         uint32_t k_idx = node.as.table_access.key;
@@ -2193,9 +2191,8 @@ void CodeEmitter::emitTableAccess(const ASTNode &node, uint32_t node_idx) {
                         << numeric_key_expr(k_idx, "_kd") << ");";
                     out << " clx::LTable* _t = static_cast<clx::LTable*>(_b.as_pointer());";
                 }
-                out << " return (_k - 1 < _t->array_size) ? clx::LValue(_t->array[_k - 1], _t->array_types[_k - 1]) "
-                       ": clx::table_get(L, clx::LValue(clx::ValueType::Table, _t), "
-                    << numeric_key_expr(k_idx, "_kd") << "); }())";
+                out << " return clx::table_get_array_slot(L, _t, _k, " << numeric_key_expr(k_idx, "_kd")
+                    << "); }())";
             }
         } else {
             uint32_t kt = node.as.table_access.key;
