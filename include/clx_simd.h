@@ -5,17 +5,31 @@
 // │  clx_simd.h · Cross-platform SIMD helpers   │
 // └─────────────────────────────────────────────┘
 
-#ifndef CLX_SIMD_H
-#define CLX_SIMD_H
+#pragma once
 
 #include <cstddef>
 #include <cstdint>
 
 #ifndef CLX_INLINE_HOT
+#if defined(_MSC_VER)
+#define CLX_INLINE_HOT __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define CLX_INLINE_HOT inline __attribute__((always_inline))
+#else
 #define CLX_INLINE_HOT inline
+#endif
 #endif
 #ifndef CLX_INLINE
 #define CLX_INLINE inline
+#endif
+#ifndef CLX_INLINE_COLD
+#if defined(_MSC_VER)
+#define CLX_INLINE_COLD inline __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define CLX_INLINE_COLD inline __attribute__((noinline))
+#else
+#define CLX_INLINE_COLD inline
+#endif
 #endif
 
 //------------------ Platform detection
@@ -403,4 +417,129 @@ CLX_INLINE_HOT int clx_find_byte_of_set(const char* s, size_t n)
     return 0;
 }
 
+//------------------ ClxByteSet : 256-bit byte set; up to 8 inclusive ranges for SIMD scans, else the raw bitmap
+struct ClxByteSet {
+    int ranges;
+    union {
+        unsigned char bits[32];
+        struct {
+            unsigned char lo[8];
+            unsigned char hi[8];
+        } span;
+    };
+};
+
+//------------------ clx_prepare_byte_set : build inclusive ranges from the bitmap in set->bits; ranges = -1 when more than 8
+CLX_INLINE_COLD void clx_prepare_byte_set(ClxByteSet* set)
+{
+    const unsigned char* bits = set->bits;
+    unsigned char lo[8];
+    unsigned char hi[8];
+    int count = 0;
+    int c = 0;
+    while (c < 256) {
+        if ((bits[c >> 3] & (1u << (c & 7))) == 0) {
+            ++c;
+            continue;
+        }
+        int start = c;
+        while (c < 256 && (bits[c >> 3] & (1u << (c & 7))) != 0)
+            ++c;
+        if (count == 8) {
+            set->ranges = -1;
+            return;
+        }
+        lo[count] = static_cast<unsigned char>(start);
+        hi[count] = static_cast<unsigned char>(c - 1);
+        ++count;
+    }
+    for (int r = 0; r < count; ++r) {
+        set->span.lo[r] = lo[r];
+        set->span.hi[r] = hi[r];
+    }
+    set->ranges = count;
+}
+
+//------------------ clx_find_first_in_set : returns pointer to first byte in s[0..n) that is in set, or s + n
+CLX_INLINE_COLD const char* clx_find_first_in_set(const char* s, size_t n, const ClxByteSet* set)
+{
+    size_t i = 0;
+    if (set->ranges < 0) {
+        for (; i < n; ++i) {
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            if (set->bits[c >> 3] & (1u << (c & 7)))
+                return s + i;
+        }
+        return s + n;
+    }
+    if (set->ranges == 0)
+        return s + n;
+
+#if defined(CLX_HAS_AVX2)
+    {
+        const __m256i zero = _mm256_setzero_si256();
+        for (; i + 32 <= n; i += 32) {
+            __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i));
+            __m256i hit = zero;
+            for (int r = 0; r < set->ranges; ++r) {
+                __m256i lo = _mm256_set1_epi8(static_cast<char>(set->span.lo[r]));
+                __m256i hi = _mm256_set1_epi8(static_cast<char>(set->span.hi[r]));
+                __m256i in = _mm256_cmpeq_epi8(_mm256_min_epu8(_mm256_max_epu8(v, lo), hi), v);
+                hit = _mm256_or_si256(hit, in);
+            }
+            uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(hit));
+            if (mask != 0)
+                return s + i + clx_ctz(mask);
+        }
+    }
+#elif defined(CLX_HAS_SSE2)
+    {
+        const __m128i zero = _mm_setzero_si128();
+        for (; i + 16 <= n; i += 16) {
+            __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + i));
+            __m128i hit = zero;
+            for (int r = 0; r < set->ranges; ++r) {
+                __m128i lo = _mm_set1_epi8(static_cast<char>(set->span.lo[r]));
+                __m128i hi = _mm_set1_epi8(static_cast<char>(set->span.hi[r]));
+                __m128i in = _mm_cmpeq_epi8(_mm_min_epu8(_mm_max_epu8(v, lo), hi), v);
+                hit = _mm_or_si128(hit, in);
+            }
+            int mask = _mm_movemask_epi8(hit);
+            if (mask != 0)
+                return s + i + clx_ctz(static_cast<unsigned>(mask));
+        }
+    }
+#elif defined(CLX_HAS_NEON)
+    {
+        const uint8x16_t zero = vdupq_n_u8(0);
+        for (; i + 16 <= n; i += 16) {
+            uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(s + i));
+            uint8x16_t hit = zero;
+            for (int r = 0; r < set->ranges; ++r) {
+                uint8x16_t lo = vdupq_n_u8(set->span.lo[r]);
+                uint8x16_t hi = vdupq_n_u8(set->span.hi[r]);
+                uint8x16_t in = vceqq_u8(vminq_u8(vmaxq_u8(v, lo), hi), v);
+                hit = vorrq_u8(hit, in);
+            }
+            uint64x2_t lanes = vreinterpretq_u64_u8(hit);
+            if (vgetq_lane_u64(lanes, 0) != 0 || vgetq_lane_u64(lanes, 1) != 0) {
+                uint8_t lane_vals[16];
+                vst1q_u8(lane_vals, hit);
+                for (int j = 0; j < 16; ++j) {
+                    if (lane_vals[j])
+                        return s + i + j;
+                }
+            }
+        }
+    }
 #endif
+
+    for (; i < n; ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        for (int r = 0; r < set->ranges; ++r) {
+            if (c >= set->span.lo[r] && c <= set->span.hi[r])
+                return s + i;
+        }
+    }
+    return s + n;
+}
