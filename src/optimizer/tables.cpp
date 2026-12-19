@@ -21,8 +21,647 @@
 
 namespace clx {
 
+//------------------ FlowUse: how the value of an expression is consumed
+enum class FlowUse : uint8_t { Value, Numeric, Store, Key, Bad };
+
+//------------------ FlowScan: value sources and array candidates for the numeric-flow fixpoint
+struct FlowScan {
+    //------------------ arrays: names declared with a table constructor and never used as a plain value
+    std::set<std::string> arrays;
+    //------------------ loop_numbers/loop_ints: numeric-for counters, always numbers (int when the bounds are ints)
+    std::set<std::string> loop_numbers;
+    std::set<std::string> loop_ints;
+    //------------------ decl_int: names declared with an integer literal initializer
+    std::set<std::string> decl_int;
+    //------------------ params: function parameter names, which can shadow a local of the same name
+    std::set<std::string> params;
+    //------------------ decl_count: how many single-name declarations a name has
+    std::map<std::string, int> decl_count;
+    //------------------ multi_decl: names declared in a multi-name or multi-value local declaration
+    std::set<std::string> multi_decl;
+    //------------------ depth/path: recursion guard for the walk
+    int depth = 0;
+    std::set<uint32_t> path;
+    //------------------ writes: element values stored into each candidate array
+    std::map<std::string, std::vector<uint32_t>> writes;
+    //------------------ local_vals: every value stored into a variable (locals and globals)
+    std::map<std::string, std::vector<uint32_t>> local_vals;
+    std::set<std::string> globals;
+    //------------------ read_locals: locals that take a direct t[k] read
+    std::map<std::string, std::set<std::string>> read_locals;
+    //------------------ bad_read/bad_array: uses that rule the array out
+    std::map<std::string, bool> bad_read;
+    std::set<std::string> bad_array;
+    //------------------ ast_name: candidate name -> its stable AST spelling
+    std::map<std::string, std::string_view> ast_name;
+};
+
+//------------------ flow_unwrap: skips parenthesis nodes
+static uint32_t flow_unwrap(const ASTContext &ctx, uint32_t idx) {
+    while (idx < ctx.nodes.size() && ctx.nodes[idx].type == NodeType::ParenExpression)
+        idx = ctx.nodes[idx].as.paren_expr.expr;
+    return idx;
+}
+
+//------------------ flow_direct_read: array name of a direct t[k] read, else empty
+static std::string flow_direct_read(const ASTContext &ctx, const FlowScan &sc, uint32_t idx) {
+    idx = flow_unwrap(ctx, idx);
+    if (idx >= ctx.nodes.size() || ctx.nodes[idx].type != NodeType::TableAccess)
+        return { };
+    uint32_t tb = ctx.nodes[idx].as.table_access.table;
+    if (tb >= ctx.nodes.size() || ctx.nodes[tb].type != NodeType::Identifier)
+        return { };
+    std::string nm(ctx.nodes[tb].as.ident.name, ctx.nodes[tb].as.ident.length);
+    return sc.arrays.count(nm) ? nm : std::string();
+}
+
+static void flow_expr(const ASTContext &ctx, FlowScan &sc, uint32_t idx, FlowUse use);
+static void flow_stmt(const ASTContext &ctx, FlowScan &sc, uint32_t idx);
+static void flow_block(const ASTContext &ctx, FlowScan &sc, uint32_t block);
+static bool flow_key_is_nonnum(const ASTContext &ctx, const FlowScan &sc, uint32_t idx, int depth);
+
+//------------------ flow_expr: records array reads with their use and plain array-value uses
+static void flow_expr(const ASTContext &ctx, FlowScan &sc, uint32_t idx, FlowUse use) {
+    if (idx == 0xFFFFFFFF || idx >= ctx.nodes.size())
+        return;
+    if (sc.depth > 400)
+        return;
+    ++sc.depth;
+    struct FlowDepthGuard {
+        int &d;
+        ~FlowDepthGuard() { --d; }
+    } _fdg{ sc.depth };
+    const auto &n = ctx.nodes[idx];
+    switch (n.type) {
+    case NodeType::ParenExpression:
+        flow_expr(ctx, sc, n.as.paren_expr.expr, use);
+        return;
+    case NodeType::TableAccess: {
+        uint32_t tb = n.as.table_access.table;
+        uint32_t key = n.as.table_access.key;
+        if (tb < ctx.nodes.size() && ctx.nodes[tb].type == NodeType::Identifier) {
+            std::string nm(ctx.nodes[tb].as.ident.name, ctx.nodes[tb].as.ident.length);
+            if (sc.arrays.count(nm)) {
+                if (use == FlowUse::Value || use == FlowUse::Bad)
+                    sc.bad_read[nm] = true;
+                if (flow_key_is_nonnum(ctx, sc, key, 0))
+                    sc.bad_array.insert(nm);
+                flow_expr(ctx, sc, key, FlowUse::Key);
+                return;
+            }
+        }
+        flow_expr(ctx, sc, tb, FlowUse::Bad);
+        flow_expr(ctx, sc, key, FlowUse::Key);
+        return;
+    }
+    case NodeType::Identifier: {
+        std::string nm(n.as.ident.name, n.as.ident.length);
+        if (sc.arrays.count(nm))
+            sc.bad_array.insert(nm);
+        return;
+    }
+    case NodeType::BinaryOp: {
+        int op = n.as.bin_op.op;
+        bool numeric = (op >= static_cast<int>(BinaryOp::Add) && op <= static_cast<int>(BinaryOp::Div))
+            || (op >= static_cast<int>(BinaryOp::Mod) && op <= static_cast<int>(BinaryOp::Shr))
+            || (op >= static_cast<int>(BinaryOp::Eq) && op <= static_cast<int>(BinaryOp::Ne));
+        FlowUse cu = numeric ? FlowUse::Numeric : FlowUse::Bad;
+        flow_expr(ctx, sc, n.as.bin_op.left, cu);
+        flow_expr(ctx, sc, n.as.bin_op.right, cu);
+        return;
+    }
+    case NodeType::UnaryOp: {
+        int op = n.as.unary_op.op;
+        bool numeric = op == static_cast<int>(UnaryOp::Minus) || op == static_cast<int>(UnaryOp::BNot);
+        flow_expr(ctx, sc, n.as.unary_op.expr, numeric ? FlowUse::Numeric : FlowUse::Bad);
+        return;
+    }
+    case NodeType::CallExpression:
+        flow_expr(ctx, sc, n.as.call_expr.target, FlowUse::Bad);
+        for (uint32_t ai = 0; ai < n.as.call_expr.arg_count; ++ai)
+            flow_expr(ctx, sc, ctx.block_statements[n.as.call_expr.first_arg + ai], FlowUse::Bad);
+        return;
+    case NodeType::IntrinsicCall:
+        for (uint32_t ai = 0; ai < n.as.intrinsic_call.arg_count; ++ai)
+            flow_expr(ctx, sc, ctx.block_statements[n.as.intrinsic_call.first_arg + ai], FlowUse::Bad);
+        return;
+    case NodeType::TableConstructor:
+        for (uint32_t ei = 0; ei < n.as.table_cons.count; ++ei) {
+            flow_expr(ctx, sc, ctx.block_statements[n.as.table_cons.first_item + ei * 2], FlowUse::Bad);
+            flow_expr(ctx, sc, ctx.block_statements[n.as.table_cons.first_item + ei * 2 + 1], FlowUse::Bad);
+        }
+        return;
+    case NodeType::FunctionDef:
+        for (uint32_t pi = 0; pi < n.as.func_def.param_count; ++pi) {
+            uint32_t pid = ctx.block_statements[n.as.func_def.first_param + pi];
+            if (pid < ctx.nodes.size() && ctx.nodes[pid].type == NodeType::Identifier)
+                sc.params.insert(std::string(ctx.nodes[pid].as.ident.name, ctx.nodes[pid].as.ident.length));
+        }
+        flow_block(ctx, sc, n.as.func_def.body_block);
+        return;
+    default:
+        return;
+    }
+}
+
+//------------------ flow_key_is_nonnum: true when the expression is provably not a number (a string key rules the array out)
+static bool flow_key_is_nonnum(const ASTContext &ctx, const FlowScan &sc, uint32_t idx, int depth) {
+    if (depth > 64 || idx == 0xFFFFFFFF || idx >= ctx.nodes.size())
+        return false;
+    const auto &n = ctx.nodes[idx];
+    switch (n.type) {
+    case NodeType::String:
+    case NodeType::NilLiteral:
+    case NodeType::TrueLiteral:
+    case NodeType::FalseLiteral:
+    case NodeType::TableConstructor:
+    case NodeType::FunctionDef:
+        return true;
+    case NodeType::ParenExpression:
+        return flow_key_is_nonnum(ctx, sc, n.as.paren_expr.expr, depth + 1);
+    case NodeType::BinaryOp:
+        return n.as.bin_op.op == static_cast<int>(BinaryOp::Concat);
+    case NodeType::UnaryOp:
+        return n.as.unary_op.op == static_cast<int>(UnaryOp::Not);
+    case NodeType::Identifier: {
+        std::string nm(n.as.ident.name, n.as.ident.length);
+        auto vit = sc.local_vals.find(nm);
+        if (vit == sc.local_vals.end() || vit->second.empty())
+            return false;
+        for (uint32_t v : vit->second) {
+            if (!flow_key_is_nonnum(ctx, sc, v, depth + 1))
+                return false;
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+//------------------ flow_store: a value written to a variable or an array element
+static void flow_store(const ASTContext &ctx, FlowScan &sc, uint32_t v, const std::string &target, bool target_is_array) {
+    std::string ra = flow_direct_read(ctx, sc, v);
+    if (!ra.empty()) {
+        if (!target.empty() && !target_is_array)
+            sc.read_locals[ra].insert(target);
+        else
+            flow_expr(ctx, sc, flow_unwrap(ctx, v), FlowUse::Store);
+        uint32_t ru = flow_unwrap(ctx, v);
+        flow_expr(ctx, sc, ctx.nodes[ru].as.table_access.key, FlowUse::Key);
+    } else {
+        flow_expr(ctx, sc, v, FlowUse::Value);
+    }
+    if (!target.empty() && !target_is_array)
+        sc.local_vals[target].push_back(v);
+}
+
+//------------------ flow_is_int_literal: integer literal node
+static bool flow_is_int_literal(const ASTContext &ctx, uint32_t idx) {
+    return idx < ctx.nodes.size() && ctx.nodes[idx].type == NodeType::Integer;
+}
+
+//------------------ flow_stmt: walks one statement, recording value sources and array uses
+static void flow_stmt(const ASTContext &ctx, FlowScan &sc, uint32_t idx) {
+    if (idx == 0xFFFFFFFF || idx >= ctx.nodes.size())
+        return;
+        const auto &n = ctx.nodes[idx];
+
+    switch (n.type) {
+    case NodeType::LocalDecl: {
+        for (uint32_t i = 0; i < n.as.local_decl.ident_count && i < n.as.local_decl.value_count; ++i) {
+            uint32_t idi = ctx.block_statements[n.as.local_decl.first_ident + i];
+            uint32_t v = ctx.block_statements[n.as.local_decl.first_value + i];
+            if (idi >= ctx.nodes.size() || ctx.nodes[idi].type != NodeType::Identifier)
+                continue;
+            std::string nm(ctx.nodes[idi].as.ident.name, ctx.nodes[idi].as.ident.length);
+            if (sc.arrays.count(nm)) {
+                if (v < ctx.nodes.size() && ctx.nodes[v].type == NodeType::TableConstructor)
+                    continue;
+                sc.bad_array.insert(nm);
+                flow_expr(ctx, sc, v, FlowUse::Bad);
+                continue;
+            }
+            if (v < ctx.nodes.size() && ctx.nodes[v].type == NodeType::Integer)
+                sc.decl_int.insert(nm);
+            flow_store(ctx, sc, v, nm, false);
+        }
+        for (uint32_t i = n.as.local_decl.ident_count; i < n.as.local_decl.value_count; ++i)
+            flow_expr(ctx, sc, ctx.block_statements[n.as.local_decl.first_value + i], FlowUse::Bad);
+        return;
+    }
+    case NodeType::Assignment: {
+        uint32_t tc = n.as.assign.target_count;
+        uint32_t vc = n.as.assign.value_count;
+        for (uint32_t i = 0; i < tc; ++i) {
+            uint32_t t = ctx.block_statements[n.as.assign.first_target + i];
+            uint32_t v = i < vc ? ctx.block_statements[n.as.assign.first_value + i] : 0xFFFFFFFF;
+            if (t >= ctx.nodes.size())
+                continue;
+            const auto &tn = ctx.nodes[t];
+            if (tn.type == NodeType::Identifier) {
+                std::string nm(tn.as.ident.name, tn.as.ident.length);
+                if (sc.arrays.count(nm)) {
+                    sc.bad_array.insert(nm);
+                    if (v != 0xFFFFFFFF)
+                        flow_expr(ctx, sc, v, FlowUse::Bad);
+                    continue;
+                }
+                if (tn.as.ident.is_global)
+                    sc.globals.insert(nm);
+                if (v != 0xFFFFFFFF)
+                    flow_store(ctx, sc, v, nm, false);
+            } else if (tn.type == NodeType::TableAccess) {
+                uint32_t tb = tn.as.table_access.table;
+                uint32_t key = tn.as.table_access.key;
+                bool arr_base = false;
+                if (tb < ctx.nodes.size() && ctx.nodes[tb].type == NodeType::Identifier) {
+                    std::string nm(ctx.nodes[tb].as.ident.name, ctx.nodes[tb].as.ident.length);
+                    if (sc.arrays.count(nm)) {
+                        arr_base = true;
+                        if (flow_key_is_nonnum(ctx, sc, key, 0))
+                            sc.bad_array.insert(nm);
+                        if (v != 0xFFFFFFFF) {
+                            sc.writes[nm].push_back(v);
+                            flow_store(ctx, sc, v, std::string(), true);
+                        }
+                    }
+                }
+                if (!arr_base) {
+                    flow_expr(ctx, sc, tb, FlowUse::Bad);
+                    if (v != 0xFFFFFFFF)
+                        flow_expr(ctx, sc, v, FlowUse::Bad);
+                }
+                flow_expr(ctx, sc, key, FlowUse::Key);
+            }
+        }
+        for (uint32_t i = tc; i < vc; ++i)
+            flow_expr(ctx, sc, ctx.block_statements[n.as.assign.first_value + i], FlowUse::Bad);
+        return;
+    }
+    case NodeType::Block:
+        flow_block(ctx, sc, idx);
+        return;
+    case NodeType::DoStatement:
+        flow_block(ctx, sc, n.as.do_stmt.body_block);
+        return;
+    case NodeType::IfStatement: {
+        flow_expr(ctx, sc, n.as.if_stmt.condition, FlowUse::Bad);
+        flow_block(ctx, sc, n.as.if_stmt.then_block);
+        uint32_t eb = n.as.if_stmt.else_block;
+        if (eb != 0xFFFFFFFF) {
+            if (eb < ctx.nodes.size() && ctx.nodes[eb].type == NodeType::IfStatement)
+                flow_stmt(ctx, sc, eb);
+            else
+                flow_block(ctx, sc, eb);
+        }
+        return;
+    }
+    case NodeType::WhileStatement:
+        flow_expr(ctx, sc, n.as.while_stmt.condition, FlowUse::Bad);
+        flow_block(ctx, sc, n.as.while_stmt.body_block);
+        return;
+    case NodeType::RepeatStatement:
+        flow_block(ctx, sc, n.as.repeat_stmt.body_block);
+        flow_expr(ctx, sc, n.as.repeat_stmt.condition, FlowUse::Bad);
+        return;
+    case NodeType::ForStatement: {
+        uint32_t vi = n.as.for_stmt.var_ident;
+        if (vi < ctx.nodes.size() && ctx.nodes[vi].type == NodeType::Identifier) {
+            std::string nm(ctx.nodes[vi].as.ident.name, ctx.nodes[vi].as.ident.length);
+            sc.loop_numbers.insert(nm);
+            //------------------ Lua runs an integer loop when the initial value and the step are integers; the limit only bounds it
+            bool int_bounds = flow_is_int_literal(ctx, n.as.for_stmt.start_expr)
+                && (n.as.for_stmt.step_expr == 0xFFFFFFFF || flow_is_int_literal(ctx, n.as.for_stmt.step_expr));
+            if (int_bounds)
+                sc.loop_ints.insert(nm);
+        }
+        flow_expr(ctx, sc, n.as.for_stmt.start_expr, FlowUse::Numeric);
+        flow_expr(ctx, sc, n.as.for_stmt.limit_expr, FlowUse::Numeric);
+        if (n.as.for_stmt.step_expr != 0xFFFFFFFF)
+            flow_expr(ctx, sc, n.as.for_stmt.step_expr, FlowUse::Numeric);
+        flow_block(ctx, sc, n.as.for_stmt.body_block);
+        return;
+    }
+    case NodeType::GenericForStatement:
+        for (uint32_t vi = 0; vi < n.as.generic_for.var_count; ++vi) {
+            uint32_t vid = ctx.block_statements[n.as.generic_for.first_var + vi];
+            if (vid < ctx.nodes.size() && ctx.nodes[vid].type == NodeType::Identifier)
+                sc.params.insert(std::string(ctx.nodes[vid].as.ident.name, ctx.nodes[vid].as.ident.length));
+        }
+        for (uint32_t ii = 0; ii < n.as.generic_for.iter_count; ++ii)
+            flow_expr(ctx, sc, ctx.block_statements[n.as.generic_for.first_iter + ii], FlowUse::Bad);
+        flow_block(ctx, sc, n.as.generic_for.body_block);
+        return;
+    case NodeType::FunctionDef:
+        for (uint32_t pi = 0; pi < n.as.func_def.param_count; ++pi) {
+            uint32_t pid = ctx.block_statements[n.as.func_def.first_param + pi];
+            if (pid < ctx.nodes.size() && ctx.nodes[pid].type == NodeType::Identifier)
+                sc.params.insert(std::string(ctx.nodes[pid].as.ident.name, ctx.nodes[pid].as.ident.length));
+        }
+        flow_block(ctx, sc, n.as.func_def.body_block);
+        return;
+    case NodeType::ReturnStatement:
+        for (uint32_t i = 0; i < n.as.return_stmt.value_count; ++i)
+            flow_expr(ctx, sc, ctx.block_statements[n.as.return_stmt.first_value + i], FlowUse::Bad);
+        return;
+    case NodeType::GlobalDeclStatement:
+        for (uint32_t i = 0; i < n.as.global_decl.value_count; ++i)
+            flow_expr(ctx, sc, ctx.block_statements[n.as.global_decl.first_value + i], FlowUse::Bad);
+        return;
+    case NodeType::CallExpression:
+        flow_expr(ctx, sc, idx, FlowUse::Bad);
+        return;
+    case NodeType::IntrinsicCall:
+        for (uint32_t ai = 0; ai < n.as.intrinsic_call.arg_count; ++ai)
+            flow_expr(ctx, sc, ctx.block_statements[n.as.intrinsic_call.first_arg + ai], FlowUse::Bad);
+        return;
+    default:
+        return;
+    }
+}
+
+//------------------ flow_block: walks every statement of a block
+static void flow_block(const ASTContext &ctx, FlowScan &sc, uint32_t block) {
+    if (block == 0xFFFFFFFF || block >= ctx.nodes.size())
+        return;
+    if (sc.depth > 400 || sc.path.count(block))
+        return;
+    sc.path.insert(block);
+    ++sc.depth;
+    struct FlowDepthGuard {
+        int &d;
+        ~FlowDepthGuard() { --d; }
+    } _fdg{ sc.depth };
+    const auto &b = ctx.nodes[block];
+    for (uint32_t i = 0; i < b.as.block.count; ++i)
+        flow_stmt(ctx, sc, ctx.block_statements[b.as.block.first_statement + i]);
+    sc.path.erase(block);
+}
+
+//------------------ flow_num_expr: true when the expression always evaluates to a number
+static bool flow_num_expr(const ASTContext &ctx, const FlowScan &sc, const std::set<std::string> &locals,
+    const std::set<std::string> &arrays, uint32_t idx, int depth) {
+    if (depth > 64 || idx == 0xFFFFFFFF || idx >= ctx.nodes.size())
+        return false;
+    const auto &n = ctx.nodes[idx];
+    switch (n.type) {
+    case NodeType::Integer:
+    case NodeType::Number:
+        return true;
+    case NodeType::ParenExpression:
+        return flow_num_expr(ctx, sc, locals, arrays, n.as.paren_expr.expr, depth + 1);
+    case NodeType::UnaryOp: {
+        int op = n.as.unary_op.op;
+        if (op == static_cast<int>(UnaryOp::Len))
+            return true;
+        if (op == static_cast<int>(UnaryOp::Minus) || op == static_cast<int>(UnaryOp::BNot))
+            return flow_num_expr(ctx, sc, locals, arrays, n.as.unary_op.expr, depth + 1);
+        return false;
+    }
+    case NodeType::BinaryOp: {
+        int op = n.as.bin_op.op;
+        bool arith = (op >= static_cast<int>(BinaryOp::Add) && op <= static_cast<int>(BinaryOp::Div))
+            || (op >= static_cast<int>(BinaryOp::Mod) && op <= static_cast<int>(BinaryOp::Shr));
+        if (arith)
+            return flow_num_expr(ctx, sc, locals, arrays, n.as.bin_op.left, depth + 1)
+                && flow_num_expr(ctx, sc, locals, arrays, n.as.bin_op.right, depth + 1);
+        if (op == static_cast<int>(BinaryOp::Or) || op == static_cast<int>(BinaryOp::And))
+            return flow_num_expr(ctx, sc, locals, arrays, n.as.bin_op.left, depth + 1)
+                && flow_num_expr(ctx, sc, locals, arrays, n.as.bin_op.right, depth + 1);
+        return false;
+    }
+    case NodeType::Identifier: {
+        std::string nm(n.as.ident.name, n.as.ident.length);
+        return locals.count(nm) > 0 || sc.loop_numbers.count(nm) > 0;
+    }
+    case NodeType::TableAccess: {
+        uint32_t tb = n.as.table_access.table;
+        if (tb >= ctx.nodes.size() || ctx.nodes[tb].type != NodeType::Identifier)
+            return false;
+        std::string nm(ctx.nodes[tb].as.ident.name, ctx.nodes[tb].as.ident.length);
+        return arrays.count(nm) > 0;
+    }
+    case NodeType::IntrinsicCall:
+        return strcmp(n.as.intrinsic_call.cname, "__clx_type") != 0
+            && strcmp(n.as.intrinsic_call.cname, "__clx_tostring") != 0;
+    default:
+        return false;
+    }
+}
+
+//------------------ flow_int_expr: true when the expression always evaluates to an integer
+static bool flow_int_expr(const ASTContext &ctx, const FlowScan &sc, const std::set<std::string> &locals,
+    const std::set<std::string> &arrays, uint32_t idx, int depth) {
+    if (depth > 64 || idx == 0xFFFFFFFF || idx >= ctx.nodes.size())
+        return false;
+    const auto &n = ctx.nodes[idx];
+    switch (n.type) {
+    case NodeType::Integer:
+        return true;
+    case NodeType::ParenExpression:
+        return flow_int_expr(ctx, sc, locals, arrays, n.as.paren_expr.expr, depth + 1);
+    case NodeType::UnaryOp: {
+        int op = n.as.unary_op.op;
+        if (op == static_cast<int>(UnaryOp::Minus) || op == static_cast<int>(UnaryOp::BNot))
+            return flow_int_expr(ctx, sc, locals, arrays, n.as.unary_op.expr, depth + 1);
+        return false;
+    }
+    case NodeType::BinaryOp: {
+        int op = n.as.bin_op.op;
+        bool int_op = (op >= static_cast<int>(BinaryOp::Add) && op <= static_cast<int>(BinaryOp::Mul))
+            || op == static_cast<int>(BinaryOp::Mod) || op == static_cast<int>(BinaryOp::FloorDiv)
+            || op == static_cast<int>(BinaryOp::And) || op == static_cast<int>(BinaryOp::Or)
+            || (op >= static_cast<int>(BinaryOp::BitAnd) && op <= static_cast<int>(BinaryOp::Shr));
+        if (int_op)
+            return flow_int_expr(ctx, sc, locals, arrays, n.as.bin_op.left, depth + 1)
+                && flow_int_expr(ctx, sc, locals, arrays, n.as.bin_op.right, depth + 1);
+        return false;
+    }
+    case NodeType::Identifier: {
+        std::string nm(n.as.ident.name, n.as.ident.length);
+        if (sc.params.count(nm))
+            return false;
+        return locals.count(nm) > 0 || sc.loop_ints.count(nm) > 0;
+    }
+    case NodeType::TableAccess: {
+        uint32_t tb = n.as.table_access.table;
+        if (tb >= ctx.nodes.size() || ctx.nodes[tb].type != NodeType::Identifier)
+            return false;
+        std::string nm(ctx.nodes[tb].as.ident.name, ctx.nodes[tb].as.ident.length);
+        return arrays.count(nm) > 0;
+    }
+    default:
+        return false;
+    }
+}
+
+//------------------ pass_numeric_flow: greatest fixpoint of numeric locals and numeric arrays
+void pass_numeric_flow(const ASTContext &ctx, AnalysisState &state, uint32_t root_node) {
+    FlowScan sc;
+    for (const auto &nd : ctx.nodes) {
+        if (nd.type != NodeType::LocalDecl)
+            continue;
+        bool single = nd.as.local_decl.ident_count == 1 && nd.as.local_decl.value_count == 1;
+        for (uint32_t ii = 0; ii < nd.as.local_decl.ident_count; ++ii) {
+            uint32_t idn = ctx.block_statements[nd.as.local_decl.first_ident + ii];
+            if (idn >= ctx.nodes.size() || ctx.nodes[idn].type != NodeType::Identifier)
+                continue;
+            std::string rn(ctx.nodes[idn].as.ident.name, ctx.nodes[idn].as.ident.length);
+            sc.decl_count[rn]++;
+            if (!sc.ast_name.count(rn))
+                sc.ast_name[rn] = std::string_view(ctx.nodes[idn].as.ident.name, ctx.nodes[idn].as.ident.length);
+            if (!single || nd.as.local_decl.value_count != nd.as.local_decl.ident_count)
+                sc.multi_decl.insert(rn);
+        }
+        if (!single)
+            continue;
+        uint32_t idi = ctx.block_statements[nd.as.local_decl.first_ident];
+        uint32_t vi = ctx.block_statements[nd.as.local_decl.first_value];
+        if (idi >= ctx.nodes.size() || ctx.nodes[idi].type != NodeType::Identifier || vi >= ctx.nodes.size())
+            continue;
+        std::string nm(ctx.nodes[idi].as.ident.name, ctx.nodes[idi].as.ident.length);
+        if (ctx.nodes[vi].type == NodeType::TableConstructor) {
+            const auto &tc = ctx.nodes[vi].as.table_cons;
+            sc.arrays.insert(nm);
+            for (uint32_t ei = 0; ei < tc.count; ++ei) {
+                uint32_t ek = ctx.block_statements[tc.first_item + ei * 2];
+                uint32_t ev = ctx.block_statements[tc.first_item + ei * 2 + 1];
+                if (ek != 0xFFFFFFFF)
+                    sc.bad_array.insert(nm);
+                else
+                    sc.writes[nm].push_back(ev);
+            }
+        }
+    }
+    for (const auto &kv : sc.decl_count) {
+        if (kv.second > 1)
+            sc.bad_array.insert(kv.first);
+    }
+
+    flow_block(ctx, sc, root_node);
+
+    for (const auto &nm : sc.bad_array)
+        sc.arrays.erase(nm);
+    for (const auto &kv : sc.bad_read) {
+        if (kv.second)
+            sc.arrays.erase(kv.first);
+    }
+
+    auto all_vals = [&](const std::vector<uint32_t> &vals, const auto &pred) {
+        if (vals.empty())
+            return false;
+        for (uint32_t v : vals) {
+            if (!pred(v))
+                return false;
+        }
+        return true;
+    };
+
+    std::set<std::string> locals;
+    std::set<std::string> arrays = sc.arrays;
+    for (int iter = 0; iter < 16; ++iter) {
+        std::set<std::string> nl;
+        std::set<std::string> na;
+        for (const auto &kv : sc.local_vals) {
+            if (all_vals(kv.second, [&](uint32_t v) { return flow_num_expr(ctx, sc, locals, arrays, v, 0); }))
+                nl.insert(kv.first);
+        }
+        for (const auto &nm : arrays) {
+            auto wit = sc.writes.find(nm);
+            if (wit == sc.writes.end())
+                continue;
+            if (!all_vals(wit->second, [&](uint32_t v) { return flow_num_expr(ctx, sc, nl, arrays, v, 0); }))
+                continue;
+            bool ok = true;
+            auto rit = sc.read_locals.find(nm);
+            if (rit != sc.read_locals.end()) {
+                for (const auto &l : rit->second) {
+                    if (!nl.count(l)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok)
+                na.insert(nm);
+        }
+        if (nl == locals && na == arrays)
+            break;
+        locals.swap(nl);
+        arrays.swap(na);
+    }
+
+    std::set<std::string> int_locals = sc.decl_int;
+    int_locals.insert(sc.loop_ints.begin(), sc.loop_ints.end());
+    std::set<std::string> int_arrays = arrays;
+    for (int iter = 0; iter < 16; ++iter) {
+        //------------------ an integer loop counter has no declaration value to test, so it stays in every round
+        std::set<std::string> nl = sc.loop_ints;
+        std::set<std::string> na;
+        for (const auto &kv : sc.local_vals) {
+            if (!locals.count(kv.first))
+                continue;
+            if (all_vals(kv.second, [&](uint32_t v) { return flow_int_expr(ctx, sc, int_locals, int_arrays, v, 0); }))
+                nl.insert(kv.first);
+        }
+        for (const auto &nm : arrays) {
+            auto wit = sc.writes.find(nm);
+            if (wit == sc.writes.end())
+                continue;
+            if (all_vals(wit->second, [&](uint32_t v) { return flow_int_expr(ctx, sc, nl, int_arrays, v, 0); }))
+                na.insert(nm);
+        }
+        if (nl == int_locals && na == int_arrays)
+            break;
+        int_locals.swap(nl);
+        int_arrays.swap(na);
+    }
+
+    //------------------ a name with several declarations breaks the by-name sets: leave such names alone
+    auto decl_ok = [&](const std::string &nm) {
+        if (sc.params.count(nm) || sc.multi_decl.count(nm))
+            return false;
+        auto it = sc.decl_count.find(nm);
+        return it == sc.decl_count.end() || it->second <= 1;
+    };
+    auto loop_ok = [&](const std::string &nm) {
+        if (sc.decl_count.count(nm) || sc.params.count(nm))
+            return false;
+        auto wit = sc.writes.find(nm);
+        return wit == sc.writes.end() || wit->second.empty();
+    };
+    for (const auto &nm : locals) {
+        if (!sc.globals.count(nm) && decl_ok(nm))
+            state.numeric_locals.insert(nm);
+    }
+    for (const auto &nm : sc.loop_numbers) {
+        if (loop_ok(nm))
+            state.numeric_locals.insert(nm);
+    }
+    for (const auto &nm : int_locals) {
+        if (!sc.globals.count(nm) && decl_ok(nm))
+            state.int_flow_locals.insert(nm);
+    }
+    for (const auto &nm : sc.loop_ints) {
+        if (loop_ok(nm))
+            state.int_flow_locals.insert(nm);
+    }
+    for (const auto &nm : arrays) {
+        auto ait = sc.ast_name.find(nm);
+        if (ait != sc.ast_name.end())
+            state.value_numeric_arrays.insert(ait->second);
+    }
+    for (const auto &nm : int_arrays) {
+        auto ait = sc.ast_name.find(nm);
+        if (ait != sc.ast_name.end())
+            state.int_flow_arrays.insert(ait->second);
+    }
+}
+
 //------------------ pass_pure_arrays: pure numeric array detection and disqualification
 void pass_pure_arrays(const ASTContext &ctx, AnalysisState &state, PassScratch &sk, uint32_t root_node) {
+    pass_numeric_flow(ctx, state, root_node);
     auto &known_numbers = sk.known_numbers;
     auto &disqualified_arrays = sk.disqualified_arrays;
     auto &empty_array_candidates = sk.empty_array_candidates;
@@ -42,10 +681,12 @@ void pass_pure_arrays(const ASTContext &ctx, AnalysisState &state, PassScratch &
 
     //------------------ disq_bare: disqualify the array used bare (or parenthesized) in a value position codegen cannot lower.
 
+    auto disq = [&](std::string_view nm) { disqualified_arrays.insert(nm); };
+
     auto disq_bare = [&](uint32_t nidx) {
         std::string_view nm = bare_ident(nidx);
         if (!nm.empty())
-            disqualified_arrays.insert(nm);
+            disq(nm);
     };
 
     //------------------ vector_iter_calls: generic-for ipairs(p)/pairs(p) exempt from the call-argument rule (native-loop lowering).
@@ -116,7 +757,7 @@ void pass_pure_arrays(const ASTContext &ctx, AnalysisState &state, PassScratch &
                         if (!has_string_key && all_numeric) {
                             pure_candidates.insert(name);
                         } else {
-                            disqualified_arrays.insert(name);
+                            disq(name);
                         }
                     } else if (tc.count == 0) {
                         empty_array_candidates.insert(name);
@@ -130,7 +771,7 @@ void pass_pure_arrays(const ASTContext &ctx, AnalysisState &state, PassScratch &
                 if (v < ctx.nodes.size() && ctx.nodes[v].type == NodeType::Identifier
                     && !yields_number(ctx, state, v, &known_numbers)) {
                     std::string_view name(ctx.nodes[v].as.ident.name, ctx.nodes[v].as.ident.length);
-                    disqualified_arrays.insert(name);
+                    disq(name);
                 }
             }
         } else if (n.type == NodeType::Assignment) {
@@ -143,7 +784,7 @@ void pass_pure_arrays(const ASTContext &ctx, AnalysisState &state, PassScratch &
                 if (v < ctx.nodes.size() && ctx.nodes[v].type == NodeType::Identifier
                     && !yields_number(ctx, state, v, &known_numbers)) {
                     std::string_view name(ctx.nodes[v].as.ident.name, ctx.nodes[v].as.ident.length);
-                    disqualified_arrays.insert(name);
+                    disq(name);
                 }
             }
             if (n.as.assign.target_count == 1) {
@@ -178,85 +819,18 @@ void pass_pure_arrays(const ASTContext &ctx, AnalysisState &state, PassScratch &
                         std::string_view tname(ctx.nodes[tb_idx].as.ident.name, ctx.nodes[tb_idx].as.ident.length);
 
                         uint32_t k_idx = ctx.nodes[t_idx].as.table_access.key;
-                        bool key_ok = yields_number(ctx, state, k_idx, &known_numbers);
-
-                        if (!key_ok) {
-
-                            std::unordered_set<uint32_t> _opt_visited;
-                            auto key_depends_on_self = [&](auto &self, uint32_t nid) -> bool {
-                                if (nid >= ctx.nodes.size() || _opt_visited.count(nid))
-                                    return false;
-                                _opt_visited.insert(nid);
-                                const auto &nn = ctx.nodes[nid];
-                                if (nn.type == NodeType::TableAccess) {
-                                    uint32_t stbl = nn.as.table_access.table;
-                                    if (stbl < ctx.nodes.size() && ctx.nodes[stbl].type == NodeType::Identifier
-                                        && std::string_view(
-                                               ctx.nodes[stbl].as.ident.name, ctx.nodes[stbl].as.ident.length)
-                                            == tname)
-                                        return true;
-                                }
-                                if (nn.type == NodeType::Identifier) {
-
-                                    std::string_view vn(nn.as.ident.name, nn.as.ident.length);
-                                    for (const auto &nd : ctx.nodes) {
-                                        if (nd.type != NodeType::Assignment)
-                                            continue;
-                                        if (nd.as.assign.target_count != 1)
-                                            continue;
-                                        uint32_t ti = ctx.block_statements[nd.as.assign.first_target];
-                                        if (ctx.nodes[ti].type != NodeType::Identifier)
-                                            continue;
-                                        if (std::string_view(ctx.nodes[ti].as.ident.name, ctx.nodes[ti].as.ident.length)
-                                            != vn)
-                                            continue;
-                                        uint32_t vi = ctx.block_statements[nd.as.assign.first_value];
-                                        return self(self, vi);
-                                    }
-                                    for (const auto &nd : ctx.nodes) {
-                                        if (nd.type != NodeType::LocalDecl)
-                                            continue;
-                                        for (uint32_t ii = 0; ii < nd.as.local_decl.ident_count; ++ii) {
-                                            uint32_t idi = ctx.block_statements[nd.as.local_decl.first_ident + ii];
-                                            if (ctx.nodes[idi].type != NodeType::Identifier)
-                                                continue;
-                                            if (std::string_view(
-                                                    ctx.nodes[idi].as.ident.name, ctx.nodes[idi].as.ident.length)
-                                                != vn)
-                                                continue;
-                                            uint32_t vi = (ii < nd.as.local_decl.value_count)
-                                                ? ctx.block_statements[nd.as.local_decl.first_value + ii]
-                                                : 0xFFFFFFFF;
-                                            if (vi != 0xFFFFFFFF)
-                                                return self(self, vi);
-                                            break;
-                                        }
-                                    }
-                                    return false;
-                                }
-                                if (nn.type == NodeType::BinaryOp)
-                                    return self(self, nn.as.bin_op.left) || self(self, nn.as.bin_op.right);
-                                if (nn.type == NodeType::UnaryOp)
-                                    return self(self, nn.as.unary_op.expr);
-                                return false;
-                            };
-                            if (!key_depends_on_self(key_depends_on_self, k_idx)) {
-                                disqualified_arrays.insert(tname);
-                            }
-                        } else {
-                            {
-                                NodeType ktype = ctx.nodes[k_idx].type;
-                                if (ktype != NodeType::Identifier && ktype != NodeType::Number
-                                    && ktype != NodeType::Integer) {
-                                    disqualified_arrays.insert(tname);
-                                }
-                            }
+                        if (k_idx < ctx.nodes.size()
+                            && (ctx.nodes[k_idx].type == NodeType::String || ctx.nodes[k_idx].type == NodeType::NilLiteral
+                                || ctx.nodes[k_idx].type == NodeType::TableConstructor)) {
+                            disq(tname);
+                        }
+                        if (n.as.assign.value_count > 0 && !state.value_numeric_arrays.count(tname)) {
                             uint32_t v_idx = ctx.block_statements[n.as.assign.first_value];
                             if (!yields_number(ctx, state, v_idx, &known_numbers)
                                 && ctx.nodes[v_idx].type != NodeType::TrueLiteral
                                 && ctx.nodes[v_idx].type != NodeType::FalseLiteral
                                 && ctx.nodes[v_idx].type != NodeType::TableAccess) {
-                                disqualified_arrays.insert(tname);
+                                disq(tname);
                             }
                         }
                     }
@@ -319,14 +893,14 @@ void pass_pure_arrays(const ASTContext &ctx, AnalysisState &state, PassScratch &
                 if (v < ctx.nodes.size()) {
                     if (ctx.nodes[v].type == NodeType::Identifier && !vec_iter_arg) {
                         std::string_view name(ctx.nodes[v].as.ident.name, ctx.nodes[v].as.ident.length);
-                        disqualified_arrays.insert(name);
+                        disq(name);
                     } else if (ctx.nodes[v].type == NodeType::TableConstructor) {
                         const auto &tc = ctx.nodes[v].as.table_cons;
                         for (uint32_t ei = 0; ei < tc.count; ++ei) {
                             uint32_t ev = ctx.block_statements[tc.first_item + ei * 2 + 1];
                             if (ev < ctx.nodes.size() && ctx.nodes[ev].type == NodeType::Identifier) {
                                 std::string_view name(ctx.nodes[ev].as.ident.name, ctx.nodes[ev].as.ident.length);
-                                disqualified_arrays.insert(name);
+                                disq(name);
                             }
                         }
                     }
@@ -349,7 +923,7 @@ void pass_pure_arrays(const ASTContext &ctx, AnalysisState &state, PassScratch &
                     ev = ctx.nodes[ev].as.paren_expr.expr;
                 if (ev < ctx.nodes.size() && ctx.nodes[ev].type == NodeType::Identifier
                     && !ctx.nodes[ev].as.ident.is_global) {
-                    disqualified_arrays.insert(
+                    disq(
                         std::string_view(ctx.nodes[ev].as.ident.name, ctx.nodes[ev].as.ident.length));
                 }
             }
@@ -360,7 +934,7 @@ void pass_pure_arrays(const ASTContext &ctx, AnalysisState &state, PassScratch &
                     v = ctx.nodes[v].as.paren_expr.expr;
                 if (v < ctx.nodes.size() && ctx.nodes[v].type == NodeType::Identifier) {
                     std::string_view name(ctx.nodes[v].as.ident.name, ctx.nodes[v].as.ident.length);
-                    disqualified_arrays.insert(name);
+                    disq(name);
                 }
             }
         } else if (n.type == NodeType::GenericForStatement) {
@@ -368,7 +942,7 @@ void pass_pure_arrays(const ASTContext &ctx, AnalysisState &state, PassScratch &
                 uint32_t v_idx = ctx.block_statements[n.as.generic_for.first_var + i];
                 if (v_idx < ctx.nodes.size() && ctx.nodes[v_idx].type == NodeType::Identifier) {
                     std::string_view name(ctx.nodes[v_idx].as.ident.name, ctx.nodes[v_idx].as.ident.length);
-                    disqualified_arrays.insert(name);
+                    disq(name);
                 }
             }
             for (uint32_t i = 0; i < n.as.generic_for.iter_count; ++i)
@@ -382,7 +956,7 @@ void pass_pure_arrays(const ASTContext &ctx, AnalysisState &state, PassScratch &
                 bool key_is_string = k_idx < ctx.nodes.size() && ctx.nodes[k_idx].type == NodeType::String;
                 bool table_paren = tb_idx < ctx.nodes.size() && ctx.nodes[tb_idx].type == NodeType::ParenExpression;
                 if (key_is_string || table_paren)
-                    disqualified_arrays.insert(tname);
+                    disq(tname);
             }
         } else if (n.type == NodeType::UnaryOp) {
             disq_bare(n.as.unary_op.expr);
@@ -416,7 +990,8 @@ void pass_pure_arrays(const ASTContext &ctx, AnalysisState &state, PassScratch &
     traverse_node(ctx, root_node, purity_cb);
 
     for (auto name : pure_candidates) {
-        if (disqualified_arrays.find(name) == disqualified_arrays.end()) {
+        if (disqualified_arrays.find(name) == disqualified_arrays.end()
+            && state.value_numeric_arrays.count(name)) {
             state.pure_numeric_arrays.insert(name);
         }
     }
@@ -814,7 +1389,9 @@ void pass_array_safety(const ASTContext &ctx, AnalysisState &state, PassScratch 
         if (k >= ctx.nodes.size())
             continue;
         NodeType kt = ctx.nodes[k].type;
-        if (kt != NodeType::Identifier && kt != NodeType::Integer && kt != NodeType::Number)
+        if (kt == NodeType::String || kt == NodeType::NilLiteral || kt == NodeType::TableConstructor)
+            continue;
+        if (!state.value_numeric_arrays.count(tname))
             continue;
         promote_ready.insert(tname);
     }
@@ -975,9 +1552,12 @@ void pass_array_safety(const ASTContext &ctx, AnalysisState &state, PassScratch 
                     if (tb < ctx.nodes.size() && ctx.nodes[tb].type == NodeType::Identifier) {
                         std::string_view tn(ctx.nodes[tb].as.ident.name, ctx.nodes[tb].as.ident.length);
                         if (is_pure2.count(tn)) {
-                            if (!key_pos_int2(key_pos_int2, k))
+                            //------------------ a flow-proven array indexes through the guarded accessors, so a dynamic key needs no range proof
+                            bool _guarded = state.value_numeric_arrays.count(tn) > 0;
+                            if (!_guarded && !key_pos_int2(key_pos_int2, k)) {
                                 violate2.insert(tn);
-                            else {
+                            }
+                            else if (!_guarded) {
                                 bool bounded = false;
                                 auto bl = state.known_table_lengths.find(tn);
                                 if (bl != state.known_table_lengths.end()) {
@@ -994,8 +1574,9 @@ void pass_array_safety(const ASTContext &ctx, AnalysisState &state, PassScratch 
                                         }
                                     }
                                 }
-                                if (!bounded)
+                                if (!bounded) {
                                     violate2.insert(tn);
+                                }
                             }
                         }
                     }
@@ -1268,6 +1849,10 @@ void pass_array_safety(const ASTContext &ctx, AnalysisState &state, PassScratch 
             int_arrays.erase(tn);
         for (const auto &nm : int_arrays)
             state.int_numeric_arrays.insert(nm);
+        for (const auto &nm : state.pure_numeric_arrays) {
+            if (state.int_flow_arrays.count(nm))
+                state.int_numeric_arrays.insert(nm);
+        }
     }
 }
 
