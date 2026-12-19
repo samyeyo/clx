@@ -5,8 +5,7 @@
 // │  clx.h · Public C++ API Header              │
 // └─────────────────────────────────────────────┘
 
-#ifndef CLX_H
-#define CLX_H
+#pragma once
 
 #include "clx_simd.h"
 #include <clx_runtime.h>
@@ -493,6 +492,26 @@ CLX_INLINE void setmetatable(LState* L, const LValue& obj, const LValue& mt)
                 throw_runtime_error("cannot change a protected metatable");
             }
         }
+        bool weak_mode = false;
+        if (new_mt) {
+            LValue mode = new_mt->gettable(L->str_mode);
+            if (mode.type == ValueType::String) {
+                const char *ms = mode.as_string();
+                uint32_t mn = mode.string_len();
+                for (uint32_t mi = 0; mi < mn; ++mi) {
+                    if (ms[mi] == 'k' || ms[mi] == 'v') {
+                        weak_mode = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (weak_mode) {
+            t->materialize_props();
+            t->flags |= LFLAG_WEAK;
+        } else {
+            t->flags &= ~LFLAG_WEAK;
+        }
         tbl_set_metatable(t, new_mt);
         if (new_mt && new_mt->age == AGE_YOUNG && t->age == AGE_OLD)
             gc_barrier_header(L, t, mt);
@@ -534,8 +553,8 @@ CLX_INLINE_HOT bool rawequal(const LValue& a, const LValue& b)
     return a.as_pointer() == b.as_pointer();
 }
 
-//------------------ Table iteration primitive
-CLX_INLINE MultiValue next(LState* L, const LValue& table, const LValue& key)
+//------------------ Table iteration primitive: next_pair_into fills raw outputs, next_into boxes them
+CLX_INLINE_HOT bool next_pair_into(LState* L, const LValue& table, LValue& key, LValue& k, LValue& v)
 {
     if (table.type != ValueType::Table) {
         throw_runtime_error("bad argument #1 to 'next' (table expected)");
@@ -543,32 +562,69 @@ CLX_INLINE MultiValue next(LState* L, const LValue& table, const LValue& key)
     LTable* t = static_cast<LTable*>(table.as_pointer());
 
     bool found_key = (key.type == ValueType::Nil);
+    uint64_t key_tombstone = (key.type == ValueType::Nil) ? HASH_EMPTY : tombstone_payload(key);
 
     if (key.type == ValueType::Nil) {
         size_t idx = clx_find_first_nonnil(reinterpret_cast<const uint8_t*>(t->array_types), t->array_size, 0);
         if (idx < t->array_size) {
-            return MultiValue({ LValue(static_cast<int64_t>(idx + 1)), LValue(t->array[idx], t->array_types[idx]) });
+            LValue nk(static_cast<int64_t>(idx + 1));
+            key = nk;
+            k = nk;
+            v = LValue(t->array[idx], t->array_types[idx]);
+            return true;
         }
     } else if (key.type == ValueType::Double || key.type == ValueType::Int64) {
         int64_t idx = key.type == ValueType::Int64 ? key.as_integer() : static_cast<int64_t>(key.as_number());
-        //------------------ only an integral numeric key lives in the array part: a fractional one is a hash key
         bool array_key = key.type == ValueType::Int64 || key.as_number() == static_cast<double>(idx);
         if (array_key && idx >= 1 && static_cast<size_t>(idx) <= t->array_size) {
             size_t found = clx_find_first_nonnil(
                 reinterpret_cast<const uint8_t*>(t->array_types), t->array_size, static_cast<size_t>(idx));
             if (found < t->array_size) {
-                return MultiValue(
-                    { LValue(static_cast<int64_t>(found + 1)), LValue(t->array[found], t->array_types[found]) });
+                LValue nk(static_cast<int64_t>(found + 1));
+                key = nk;
+                k = nk;
+                v = LValue(t->array[found], t->array_types[found]);
+                return true;
             }
             found_key = true;
         }
+    }
+
+    const LTableShape* sh = t->shape;
+    const LTableProps* pv = sh ? table_props_ro(t) : nullptr;
+    bool scan_dense = false;
+    uint32_t dense_from = 0;
+    if (key.type == ValueType::Nil || found_key) {
+        scan_dense = true;
+    } else if (key.type == ValueType::String && sh) {
+        uint32_t found_slot = table_shape_find(sh, key);
+        if (found_slot == LTABLE_PROP_MISS)
+            throw_runtime_error("invalid key to 'next'");
+        dense_from = found_slot + 1;
+        scan_dense = true;
+    }
+    if (scan_dense) {
+        if (pv) {
+            uint32_t n = sh->slot_count;
+            for (uint32_t si = dense_from; si < n; ++si) {
+                if (pv->types[si] != ValueType::Nil) {
+                    LValue nk = sh->slot_keys[si];
+                    LValue nv = prop_value(pv, si);
+                    key = nk;
+                    k = nk;
+                    v = nv;
+                    return true;
+                }
+            }
+        }
+        found_key = true;
     }
 
     LTableExt* ex = t->ext;
     if (!ex || ex->hash_size == 0) {
         if (key.type != ValueType::Nil && !found_key)
             throw_runtime_error("invalid key to 'next'");
-        return MultiValue(LValue());
+        return false;
     }
 
     size_t scan_start = 0;
@@ -576,17 +632,24 @@ CLX_INLINE MultiValue next(LState* L, const LValue& table, const LValue& key)
         uint32_t mask = static_cast<uint32_t>(ex->hash_size - 1);
         uint64_t h = lvalue_hash(key) & mask;
         bool located = false;
+        size_t tombstone = static_cast<size_t>(-1);
         for (;;) {
             HashEntry& e = ex->entries[h];
             if (e.ktype == ValueType::Nil) {
                 if (e.key.payload.u64 == HASH_EMPTY)
                     break;
+                if (tombstone == static_cast<size_t>(-1) && e.key.payload.u64 == key_tombstone)
+                    tombstone = h;
             } else if (lvalue_eq_fast(LValue(e.key, e.ktype), key)) {
                 located = true;
                 scan_start = h + 1;
                 break;
             }
             h = (h + 1) & mask;
+        }
+        if (!located && tombstone != static_cast<size_t>(-1)) {
+            located = true;
+            scan_start = tombstone + 1;
         }
         if (!located)
             throw_runtime_error("invalid key to 'next'");
@@ -606,20 +669,85 @@ CLX_INLINE MultiValue next(LState* L, const LValue& table, const LValue& key)
                     if (idx >= ex->hash_size)
                         break;
                     HashEntry& e = ex->entries[idx];
-                    if (e.vtype != ValueType::Nil)
-                        return MultiValue({ LValue(e.key, e.ktype), LValue(e.val, e.vtype) });
+                    if (e.vtype != ValueType::Nil) {
+                        LValue nk(e.key, e.ktype);
+                        LValue nv(e.val, e.vtype);
+                        key = nk;
+                        k = nk;
+                        v = nv;
+                        return true;
+                    }
                     bits &= bits - 1;
                 }
             }
         } else {
             for (size_t i = scan_start; i < ex->hash_size; ++i) {
                 HashEntry& e = ex->entries[i];
-                if (e.vtype != ValueType::Nil)
-                    return MultiValue({ LValue(e.key, e.ktype), LValue(e.val, e.vtype) });
+                if (e.vtype != ValueType::Nil) {
+                    LValue nk(e.key, e.ktype);
+                    LValue nv(e.val, e.vtype);
+                    key = nk;
+                    k = nk;
+                    v = nv;
+                    return true;
+                }
             }
         }
     }
-    return MultiValue(LValue());
+    return false;
+}
+
+CLX_INLINE void next_into(LState* L, const LValue& table, const LValue& key, MultiValue& out)
+{
+    LValue cur = key;
+    LValue k, v;
+    if (next_pair_into(L, table, cur, k, v))
+        out.reset_two(k, v);
+    else
+        out.reset_empty();
+}
+
+CLX_INLINE MultiValue next(LState* L, const LValue& table, const LValue& key)
+{
+    MultiValue out;
+    next_into(L, table, key, out);
+    return out;
+}
+
+//------------------ ipairs iteration primitives: the pair form feeds the fast loop, the MultiValue form the general one
+CLX_INLINE_HOT bool ipairs_pair_into(LState* L, const LValue& s, LValue& var, LValue& k, LValue& v)
+{
+    if (s.type != ValueType::Table)
+        return false;
+    LTable* t = static_cast<LTable*>(s.as_pointer());
+    int64_t idx = var.type == Int64 ? var.as_integer() : static_cast<int64_t>(var.as_number());
+    idx = static_cast<int64_t>(static_cast<uint64_t>(idx) + 1u);
+    if (idx >= 1 && static_cast<size_t>(idx) <= t->array_size && t->array_types[idx - 1] != ValueType::Nil) {
+        LValue nk(static_cast<int64_t>(idx));
+        LValue nv(t->array[idx - 1], t->array_types[idx - 1]);
+        var = nk;
+        k = nk;
+        v = nv;
+        return true;
+    }
+    LValue val = table_get(L, s, LValue(idx));
+    if (val.type == Nil)
+        return false;
+    LValue nk(static_cast<int64_t>(idx));
+    var = nk;
+    k = nk;
+    v = val;
+    return true;
+}
+
+CLX_INLINE void ipairs_step_into(LState* L, const LValue& s, const LValue& var, MultiValue& out)
+{
+    LValue cur = var;
+    LValue k, v;
+    if (ipairs_pair_into(L, s, cur, k, v))
+        out.reset_two(k, v);
+    else
+        out.reset_empty();
 }
 
 //------------------ Raw length (no metamethods)
@@ -916,5 +1044,3 @@ CLX_INLINE table_iterator iterate(LState* L, const LValue& table)
 CLX_API LValue luaapi_c_module_open(LState* L, int (*openf)(struct ::lua_State*), const char* modname);
 
 }
-
-#endif
