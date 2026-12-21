@@ -8,6 +8,7 @@ global <const> *
 -- local debug = require "debug"
 
 local maxint = math.maxinteger
+local is_windows = package.config:sub(1, 1) == "\\"
 
 assert(type(os.getenv"PATH") == "string")
 
@@ -289,9 +290,6 @@ f = nil; collectgarbage()
 assert(n == 6)
 assert(os.remove(otherfile))
 
---[==[
--- io.lines(filename, ...formats) is not implemented in clx: the iterator reads whole lines and
--- ignores the format arguments (and so never reports "too many arguments" either).
 do  -- bug in 5.3.1
   io.output(otherfile)
   io.write(string.rep("a", 300), "\n")
@@ -305,7 +303,6 @@ do  -- bug in 5.3.1
   collectgarbage()   -- ensure 'otherfile' is closed
   assert(os.remove(otherfile))
 end
-]==]
 
 io.input(file)
 do  -- test error returns
@@ -479,7 +476,7 @@ end
 
 
 do print("testing flush")
-  local f = io.output("/dev/null")
+  local f = io.output(is_windows and "NUL" or "/dev/null")
   assert(f:write("abcd"))   -- write to buffer
   assert(f:flush())         -- write to device
   assert(f:write("abcd"))   -- write to buffer
@@ -742,7 +739,7 @@ do
 end
 
 
-if T and T.nonblock and not _port then
+if T and T.nonblock and not _port and not is_windows then
   print("testing failed write")
 
   -- unable to write anything to /dev/full
@@ -793,7 +790,7 @@ if not _soft then
   x = nil; y = nil
 end
 
-if not _port then
+if not _port and not is_windows then
   local progname
   do  -- get name of running executable
     local arg = arg or ARG
@@ -850,6 +847,48 @@ if not _port then
   print("(done)")
 end
 
+-- Windows counterpart of the block above: same checks with cmd commands. There is no
+-- signal status or Lua '-e' entry, so the table only covers success and exit codes.
+if not _port and is_windows then
+  print("testing popen/pclose and execute (Windows)")
+  -- invalid mode for popen
+  checkerr("invalid mode", io.popen, "ver", "")
+  checkerr("invalid mode", io.popen, "ver", "r+")
+  checkerr("invalid mode", io.popen, "ver", "rw")
+  do  -- basic tests for popen
+    local file = os.tmpname()
+    local f = assert(io.popen("more > \"" .. file .. "\"", "w"))
+    f:write("a line\n")
+    assert(f:close())
+    local f = assert(io.popen("type \"" .. file .. "\"", "r"))
+    assert(f:read("l") == "a line")
+    assert(f:close())
+    assert(os.remove(file))
+  end
+
+  local tests = {
+    -- command,   what,  code
+    {"ver > NUL", "ok"},
+    {"not-to-be-found-command", "exit"},
+    {"exit 3", "exit", 3},
+    {"exit 129", "exit", 129},
+  }
+  print("\n(some error messages are expected now)")
+  for _, v in ipairs(tests) do
+    local x, y, z = io.popen(v[1]):close()
+    local x1, y1, z1 = os.execute(v[1])
+    assert(x == x1 and y == y1 and z == z1)
+    if v[2] == "ok" then
+      assert(x and y == 'exit' and z == 0)
+    else
+      assert(not x and y == v[2])   -- correct status and 'what'
+      -- correct code if known (but always different from 0)
+      assert((v[3] == nil and z > 0) or v[3] == z)
+    end
+  end
+  print("(done)")
+end
+
 
 -- testing tmpfile
 f = io.tmpfile()
@@ -886,7 +925,7 @@ local function checkDateTable (t)
 end
 
 checkDateTable(os.time())
-if not _port then
+if not _port and not is_windows then
   -- assume that time_t can represent these values
   checkDateTable(0)
   checkDateTable(1)
@@ -922,7 +961,7 @@ if string.packsize("i") == 4 then   -- 4-byte ints
 end
 
 
-if not _port then
+if not _port and not is_windows then
   -- test Posix-specific modifiers
   assert(type(os.date("%Ex")) == 'string')
   assert(type(os.date("%Oy")) == 'string')
