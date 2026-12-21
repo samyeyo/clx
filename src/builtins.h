@@ -5,8 +5,7 @@
 // │  builtins.h · Std module builtin registry   │
 // └─────────────────────────────────────────────┘
 
-#ifndef CLX_BUILTINS_H
-#define CLX_BUILTINS_H
+#pragma once
 
 #include <cstdint>
 #include <string_view>
@@ -149,5 +148,3 @@ inline bool is_std_module_name(std::string_view name) {
 }
 
 }
-
-#endif

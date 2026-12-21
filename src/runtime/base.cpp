@@ -13,7 +13,6 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
-#include <iostream>
 
 namespace clx {
 
@@ -31,7 +30,16 @@ clx::MultiValue lua_error(clx::LState *L, const clx::LValue *args, size_t count)
         std::string prefix = clx::file_line_prefix(L);
         std::string err_str(err_val.as_string(), err_val.string_len());
         std::string full_msg = prefix + err_str;
-        throw clx::LRuntimeException(clx::string(L, full_msg.data(), full_msg.size()));
+        clx::LValue err_obj = clx::string(L, full_msg.data(), full_msg.size());
+        if (L->fast_jmp_buf && L->fast_unwind_block == 0) {
+            L->fast_err_obj = err_obj;
+            std::longjmp(*L->fast_jmp_buf, 1);
+        }
+        throw clx::LRuntimeException(err_obj);
+    }
+    if (L->fast_jmp_buf && L->fast_unwind_block == 0) {
+        L->fast_err_obj = err_val;
+        std::longjmp(*L->fast_jmp_buf, 1);
     }
     throw clx::LRuntimeException(err_val);
 }
@@ -176,7 +184,7 @@ static void print_write(const char *p, size_t n) {
     if (clx_io_write_ptr)
         clx_io_write_ptr(stdout, p, n);
     else
-        std::cout.write(p, static_cast<std::streamsize>(n));
+        std::fwrite(p, 1, n, stdout);
 }
 
 static MultiValue print(LState *L, const LValue *args, size_t count) {
@@ -245,6 +253,8 @@ MultiValue collectgarbage(LState *L, const LValue *args, size_t arg_count) {
             clx::string(L, L->gc_mode == LState::GCMode::Generational ? "generational" : "incremental"));
         st->settable(LValue(L->intern_string("collects")), LValue(static_cast<int64_t>(L->gc_stats_collects)));
         st->settable(LValue(L->intern_string("minors")), LValue(static_cast<int64_t>(L->gc_stats_minors)));
+        st->settable(LValue(L->intern_string("strings")), LValue(static_cast<int64_t>(L->string_pool.count)));
+        st->settable(LValue(L->intern_string("string_cap")), LValue(static_cast<int64_t>(L->string_pool.capacity)));
         st->settable(
             LValue(L->intern_string("minor_freed_kb")), LValue(static_cast<double>(L->gc_stats_minor_freed) / 1024.0));
         st->settable(
@@ -463,12 +473,12 @@ static MultiValue warn(LState *L, const LValue *args, size_t count) {
         if (clx_io_write_ptr)
             clx_io_write_ptr(stderr, s.data(), s.size());
         else
-            std::cerr << s;
+            std::fwrite(s.data(), 1, s.size(), stderr);
     }
     if (clx_io_write_ptr)
         clx_io_write_ptr(stderr, "\n", 1);
     else
-        std::cerr << "\n";
+        std::fputc('\n', stderr);
     return MultiValue();
 }
 
@@ -478,7 +488,7 @@ static MultiValue require(LState *L, const LValue *args, size_t count) {
 }
 
 //------------------ clx_next: returns next key-value pair from a table (global next function)
-static MultiValue lua_next(LState *L, const LValue *args, size_t count) {
+MultiValue native_lua_next_impl(LState *L, const LValue *args, size_t count) {
     if (count == 0)
         clx::error(L, bad_arg_msg(L, 1, "next", "table expected").c_str());
     clx::check_table(L, args[0]);
@@ -505,7 +515,8 @@ static MultiValue pairs(LState *L, const LValue *args, size_t count) {
         }
     }
 
-    return MultiValue({ get_global(L, "next"), t, LValue(), LValue() }, L);
+    LValue next_val = L->_G->gettable(L->str_next);
+    return MultiValue(next_val, t, LValue(), LValue());
 }
 
 //------------------ clx_select: selects a range of arguments (global select function)
@@ -541,17 +552,11 @@ static clx::MultiValue select(clx::LState *L, const clx::LValue *args, size_t ar
         return clx::MultiValue();
     }
 
-    std::vector<clx::LValue> ret_vals;
-    ret_vals.reserve(n - idx + 1);
-    for (int64_t i = idx; i <= n; ++i) {
-        ret_vals.push_back(args[i]);
-    }
-
-    return clx::MultiValue(ret_vals, L);
+    return clx::MultiValue(args + idx, static_cast<size_t>(n - idx + 1), L);
 }
 
 //------------------ clx_ipairs_iter: iterator function for ipairs traversal
-static MultiValue ipairs_iter(LState *L, const LValue *args, size_t count) {
+MultiValue native_ipairs_iter_impl(LState *L, const LValue *args, size_t count) {
     if (count < 2 || !clx::is_table(args[0]))
         return MultiValue();
 
@@ -573,6 +578,10 @@ static MultiValue ipairs_iter(LState *L, const LValue *args, size_t count) {
     return MultiValue({ clx::integer(idx), val });
 }
 
+//------------------ native iterator pointers for the generic-for fast path
+RawCFunction native_next_fn() { return native_lua_next_impl; }
+RawCFunction native_ipairs_iter_fn() { return native_ipairs_iter_impl; }
+
 //------------------ clx_ipairs: returns iterator for array traversal (global ipairs function)
 static MultiValue ipairs(LState *L, const LValue *args, size_t count) {
     if (count == 0) {
@@ -592,14 +601,14 @@ static MultiValue ipairs(LState *L, const LValue *args, size_t count) {
         }
     }
 
-    LValue ipairs_iter_val = get_global(L, "_ipairs_iter");
+    LValue ipairs_iter_val = L->_G->gettable(L->str_ipairs_iter);
     if (clx::is_nil(ipairs_iter_val)) {
         LValue g = LValue(Table, L->_G);
-        clx::set_function(L, g, "_ipairs_iter", ipairs_iter);
-        ipairs_iter_val = get_global(L, "_ipairs_iter");
+        clx::set_function(L, g, "_ipairs_iter", native_ipairs_iter_impl);
+        ipairs_iter_val = L->_G->gettable(L->str_ipairs_iter);
     }
 
-    return MultiValue({ ipairs_iter_val, t, clx::number(0.0) });
+    return MultiValue(ipairs_iter_val, t, clx::number(0.0));
 }
 
 //------------------ luastd_base: registers all base library functions into the global table
@@ -610,7 +619,7 @@ void luastd_base(LState *L) {
             { "tostring", tostring }, { "tonumber", tonumber }, { "rawequal", lua_rawequal }, { "rawget", rawget },
             { "rawset", rawset }, { "rawlen", lua_rawlen }, { "setmetatable", lua_setmetatable },
             { "getmetatable", lua_getmetatable }, { "collectgarbage", collectgarbage }, { "type", type },
-            { "pcall", lua_pcall }, { "xpcall", lua_xpcall }, { "warn", warn }, { "next", lua_next },
+            { "pcall", lua_pcall }, { "xpcall", lua_xpcall }, { "warn", warn }, { "next", native_lua_next_impl },
             { "pairs", pairs }, { "ipairs", ipairs }, { "select", select } });
     clx::set_field(L, g, "_VERSION", clx::string(L, "Lua 5.5"));
 }
@@ -637,7 +646,9 @@ CLX_BASE_REG(type, type)
 CLX_BASE_REG(pcall, lua_pcall)
 CLX_BASE_REG(xpcall, lua_xpcall)
 CLX_BASE_REG(warn, warn)
-CLX_BASE_REG(next, lua_next)
+void luastd_base_next(LState *L) {
+    clx::set_function(L, LValue(Table, L->_G), "next", native_lua_next_impl);
+}
 CLX_BASE_REG(pairs, pairs)
 CLX_BASE_REG(ipairs, ipairs)
 CLX_BASE_REG(select, select)

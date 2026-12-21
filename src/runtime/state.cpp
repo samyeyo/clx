@@ -10,12 +10,12 @@
 #include "internal.h"
 #include "vm/vm_convert.h"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <iostream>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -24,7 +24,12 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
+#endif
+#if defined(__linux__) && defined(__GLIBC__)
+//------------------ __libc_stack_end: glibc's main-thread stack top, used instead of scanning /proc/self/maps
+extern "C" void *__libc_stack_end;
 #endif
 
 namespace clx {
@@ -35,57 +40,56 @@ char *main_stack_low();
 //------------------ LState::LState — state constructor
 LState::LState()
     : allocated_objects(nullptr)
-    , free_tables(nullptr)
-    , free_tables_big(nullptr)
     , free_functions(nullptr)
     , metatabled_ud(nullptr)
     , object_count(0)
     , gc_bytes_threshold(2 * 1024 * 1024)
     , string_metatable(nullptr) {
     _G = slab_alloc_table();
-    allocated_bytes += sizeof(LTable);
+    allocated_bytes += table_alloc_bytes(_G);
     _G->next = allocated_objects;
     allocated_objects = _G;
     object_count++;
     _G->settable(LValue(intern_string("_G")), LValue(Table, _G));
 
-    str_index = LValue(intern_string("__index"));
-    str_newindex = LValue(intern_string("__newindex"));
-    str_gc = LValue(intern_string("__gc"));
-    str_mode = LValue(intern_string("__mode"));
-    str_call = LValue(intern_string("__call"));
-    str_close = LValue(intern_string("__close"));
-    str_pairs = LValue(intern_string("__pairs"));
-    str_tostring = LValue(intern_string("__tostring"));
-    str_len = LValue(intern_string("__len"));
-    str_eq = LValue(intern_string("__eq"));
-    str_lt = LValue(intern_string("__lt"));
-    str_le = LValue(intern_string("__le"));
-    str_concat = LValue(intern_string("__concat"));
-    str_add = LValue(intern_string("__add"));
-    str_sub = LValue(intern_string("__sub"));
-    str_mul = LValue(intern_string("__mul"));
-    str_div = LValue(intern_string("__div"));
-    str_mod = LValue(intern_string("__mod"));
-    str_idiv = LValue(intern_string("__idiv"));
-    str_pow = LValue(intern_string("__pow"));
-    str_unm = LValue(intern_string("__unm"));
-    str_band = LValue(intern_string("__band"));
-    str_bor = LValue(intern_string("__bor"));
-    str_bxor = LValue(intern_string("__bxor"));
-    str_shl = LValue(intern_string("__shl"));
-    str_shr = LValue(intern_string("__shr"));
-    str_bnot = LValue(intern_string("__bnot"));
-    str_metatable = LValue(intern_string("__metatable"));
-    str_name = LValue(intern_string("__name"));
-    str_ipairs = LValue(intern_string("__ipairs"));
+    //------------------ metamethod name batch: one table drives the interns, so the pool grows once
+    static const struct {
+        const char *name;
+        uint32_t len;
+    } mm_names[] = {
+        { "__index", 7 }, { "__newindex", 10 }, { "__gc", 4 }, { "__mode", 6 }, { "__call", 6 }, { "__close", 7 },
+        { "__pairs", 7 }, { "__tostring", 10 }, { "__len", 5 }, { "__eq", 4 }, { "__lt", 4 }, { "__le", 4 },
+        { "__concat", 8 }, { "__add", 5 }, { "__sub", 5 }, { "__mul", 5 }, { "__div", 5 }, { "__mod", 5 },
+        { "__idiv", 6 }, { "__pow", 5 }, { "__unm", 5 }, { "__band", 6 }, { "__bor", 5 }, { "__bxor", 6 },
+        { "__shl", 5 }, { "__shr", 5 }, { "__bnot", 6 }, { "__metatable", 11 }, { "__name", 6 }, { "__ipairs", 8 },
+    };
+    LValue *const mm_fields[] = {
+        &str_index, &str_newindex, &str_gc, &str_mode, &str_call, &str_close,
+        &str_pairs, &str_tostring, &str_len, &str_eq, &str_lt, &str_le,
+        &str_concat, &str_add, &str_sub, &str_mul, &str_div, &str_mod,
+        &str_idiv, &str_pow, &str_unm, &str_band, &str_bor, &str_bxor,
+        &str_shl, &str_shr, &str_bnot, &str_metatable, &str_name, &str_ipairs,
+    };
+    static_assert(sizeof(mm_names) / sizeof(mm_names[0]) == sizeof(mm_fields) / sizeof(mm_fields[0]),
+        "metamethod name table out of step with the field table");
+    for (size_t mmi = 0; mmi < sizeof(mm_names) / sizeof(mm_names[0]); ++mmi)
+        *mm_fields[mmi] = LValue(intern_string(mm_names[mmi].name, mm_names[mmi].len));
+    str_next = LValue(intern_string("next", 4));
+    str_ipairs_iter = LValue(intern_string("_ipairs_iter", 12));
+    {
+        static const char *const type_name_list[10] = { "nil", "boolean", "number", "number", "string", "table",
+            "function", "userdata", "thread", "userdata" };
+        for (int ti = 0; ti < 10; ++ti)
+            type_names[ti] = LValue(intern_string(type_name_list[ti]));
+        str_true = LValue(intern_string("true", 4));
+        str_false = LValue(intern_string("false", 5));
+    }
 
-    //------------------ GC work-vector pre-sizing: callgrind showed vector growth dominating a minor
 
-    gc_worklist.reserve(1 << 18);
-    gc_recent.reserve(1 << 18);
-    gc_remembered.reserve(1 << 16);
-    gc_pinned.reserve(1 << 16);
+    gc_worklist.reserve(1 << 10);
+    gc_recent.reserve(1 << 10);
+    gc_remembered.reserve(1 << 8);
+    gc_pinned.reserve(1 << 8);
 
     //------------------ GC mode / tuning knobs (environment override)
 
@@ -106,7 +110,6 @@ LState::LState()
         if (v > 0)
             gc_major_threshold = size_t(v) * 1024;
     }
-
     stack_low = main_stack_low();
 }
 
@@ -121,6 +124,21 @@ char *main_stack_low() {
         return nullptr;
     return high - size + (64 * 1024);
 #elif defined(__linux__)
+    static thread_local char *cached = nullptr;
+    if (cached)
+        return cached;
+#if defined(__GLIBC__)
+    if (__libc_stack_end) {
+        struct rlimit rl;
+        char probe = 0;
+        char *top = static_cast<char *>(__libc_stack_end);
+        if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+            size_t size = static_cast<size_t>(rl.rlim_cur);
+            if (size > (128u * 1024u) && &probe < top && static_cast<size_t>(top - &probe) < size)
+                return cached = top - size + (64 * 1024);
+        }
+    }
+#endif
     pthread_attr_t attr;
     if (pthread_getattr_np(pthread_self(), &attr) != 0)
         return nullptr;
@@ -130,7 +148,7 @@ char *main_stack_low() {
     pthread_attr_destroy(&attr);
     if (rc != 0 || !addr || size <= (128u * 1024u))
         return nullptr;
-    return static_cast<char *>(addr) + (64 * 1024);
+    return cached = static_cast<char *>(addr) + (64 * 1024);
 #else
     return nullptr;
 #endif
@@ -149,15 +167,12 @@ void raise_stack_overflow(LState *L) {
 }
 
 static void dtor_free_table(LState *L, LTable *t) {
-    if (clx_table_release_ptr && t->ext && t->ext->vm_origin >= 0)
+    if ((t->flags & LFLAG_VM_ORIGIN) && clx_table_release_ptr)
         clx_table_release_ptr(L, t);
     table_free_array(t->array, t->array_types, t->small_array);
     if (t->ext) {
-        table_free_hash(t->ext->entries, t->ext->hash_bitmap);
-        if (t->ext->ic) {
-            delete[] t->ext->ic;
-            t->ext->ic = nullptr;
-        }
+        if (!t->ext->hash_inline)
+            table_free_hash(t->ext->entries, t->ext->hash_bitmap);
         delete t->ext;
         t->ext = nullptr;
     }
@@ -171,26 +186,34 @@ static void dtor_free_table(LState *L, LTable *t) {
 }
 
 //------------------ LState::slab_alloc_table — bump-allocate an LTable from the current slab
-LTable *LState::slab_alloc_table() {
+LTable *LState::slab_alloc_table(bool compact) {
     static_assert(alignof(LTable) <= 16, "slab bump assumes 16-byte-aligned table slots");
-    if (slab_current + sizeof(LTable) > slab_end) {
-        constexpr size_t kAlign = 16;
-
-        size_t slab_bytes = sizeof(TableSlab) + kAlign + SLAB_TABLE_COUNT * sizeof(LTable);
+    constexpr size_t kAlign = 16;
+    const size_t slot_bytes = compact ? LTABLE_COMPACT_BYTES : sizeof(LTable);
+    char *&cur = compact ? compact_slab_current : slab_current;
+    char *&end = compact ? compact_slab_end : slab_end;
+    TableSlab *&blocks = compact ? compact_slab_blocks : slab_blocks;
+    size_t &target = compact ? compact_slab_table_target : slab_table_target;
+    if (!cur || cur + slot_bytes > end) {
+        size_t slab_bytes = sizeof(TableSlab) + kAlign + target * slot_bytes;
         char *mem = static_cast<char *>(std::malloc(slab_bytes));
         if (!mem)
             throw std::bad_alloc();
         TableSlab *slab = reinterpret_cast<TableSlab *>(mem);
-        slab->next = slab_blocks;
-        slab_blocks = slab;
+        slab->next = blocks;
+        blocks = slab;
         uintptr_t data = reinterpret_cast<uintptr_t>(mem) + sizeof(TableSlab);
         data = (data + (kAlign - 1)) & ~static_cast<uintptr_t>(kAlign - 1);
-        slab_current = reinterpret_cast<char *>(data);
-        slab_end = mem + slab_bytes;
+        cur = reinterpret_cast<char *>(data);
+        end = mem + slab_bytes;
+        if (target < SLAB_TABLE_COUNT)
+            target *= 2;
     }
-    LTable *t = new (slab_current) LTable();
-    slab_current += sizeof(LTable);
+    LTable *t = new (cur) LTable();
+    cur += slot_bytes;
     t->flags |= LFLAG_SLAB;
+    if (compact)
+        t->flags |= LFLAG_COMPACT;
     return t;
 }
 
@@ -204,6 +227,14 @@ void LState::slab_release() {
     }
     slab_blocks = nullptr;
     slab_current = slab_end = nullptr;
+    s = compact_slab_blocks;
+    while (s) {
+        TableSlab *n = s->next;
+        std::free(s);
+        s = n;
+    }
+    compact_slab_blocks = nullptr;
+    compact_slab_current = compact_slab_end = nullptr;
 }
 
 //------------------ FinalizingUdGuard — keep the dying userdata recognizable as a full userdata for __gc
@@ -229,7 +260,7 @@ void LState::invoke_gc_finalizer(LUserdata *ud, const char *tag) {
     FinalizingUdGuard finalizing(this, ud);
     try {
         CallSite gc_site = { tag, 0, false, false };
-        call_function(this, gc_func, args, 1, &gc_site);
+        call_function_rooted(this, gc_func, args, 1, &gc_site);
     } catch (...) {
     }
 }
@@ -248,13 +279,15 @@ void LState::invoke_gc_finalizer(LTable *t, const char *tag) {
     RootRange rr(this, args, 1);
     try {
         CallSite gc_site = { tag, 0, false, false };
-        call_function(this, gc_func, args, 1, &gc_site);
+        call_function_rooted(this, gc_func, args, 1, &gc_site);
     } catch (...) {
     }
 }
 
 //------------------ LState::run_exit_finalizers: run the __gc of every marked table and userdata still alive, like lua_close
 void LState::run_exit_finalizers() {
+    if (gc_finalizer_marks == 0)
+        return;
     std::vector<LHeader *> dying;
     for (int pass = 0; pass < 2; ++pass) {
         for (LHeader *h = (pass == 0) ? allocated_objects : old_objects; h; h = h->next) {
@@ -278,6 +311,7 @@ void (*clx_io_write_ptr)(FILE *fp, const char *p, size_t n) = nullptr;
 MultiValue (*clx_string_dump_hook)(LState *L, const LValue *args, size_t count) = nullptr;
 bool (*clx_vm_debug_upvalue_hook)(LState *L, LHeader *fn, int64_t n, LValue &name, LValue &value) = nullptr;
 bool (*clx_vm_debug_getinfo_hook)(LState *L, const LValue &fn, const char *what, LValue &out) = nullptr;
+void (*clx_vm_release_ptr)(LState *L) = nullptr;
 
 //------------------ exec_result: stock luaL_execresult — wait status decoded into (ok, "exit"|"signal", code)
 MultiValue exec_result(LState *L, int status) {
@@ -310,6 +344,9 @@ LState::~LState() {
     }
 
     run_exit_finalizers();
+
+    if (clx_vm_release_ptr)
+        clx_vm_release_ptr(this);
 
     for (int pass = 0; pass < 2; ++pass) {
         LHeader *curr = (pass == 0) ? allocated_objects : old_objects;
@@ -356,20 +393,25 @@ LState::~LState() {
     }
     gc_finalizable_ud = nullptr;
 
-    LTable *ft = free_tables;
-    while (ft) {
-        LTable *next = static_cast<LTable *>(ft->next);
+    for (LTable *ft : free_tables)
         dtor_free_table(this, ft);
-        ft = next;
-    }
-    free_tables = nullptr;
-    ft = free_tables_big;
-    while (ft) {
-        LTable *next = static_cast<LTable *>(ft->next);
+    free_tables.clear();
+    for (LTable *ft : free_tables_big)
         dtor_free_table(this, ft);
-        ft = next;
+    free_tables_big.clear();
+    for (LTable *ft : free_tables_compact)
+        dtor_free_table(this, ft);
+    free_tables_compact.clear();
+
+    LTableExt *fe = free_exts;
+    while (fe) {
+        LTableExt *next = fe->free_next;
+        if (fe->entries && !fe->hash_inline)
+            table_free_hash(fe->entries, fe->hash_bitmap);
+        delete fe;
+        fe = next;
     }
-    free_tables_big = nullptr;
+    free_exts = nullptr;
 
     slab_release();
 
@@ -406,9 +448,10 @@ LState::~LState() {
     main_thread = nullptr;
 }
 
-//------------------ CloseGuard::~CloseGuard — close guard destructor
-CloseGuard::~CloseGuard() noexcept(false) {
+//------------------ CloseGuard::close_guard_slow — close guard destructor slow path
+void CloseGuard::close_guard_slow() noexcept(false) {
     //------------------ <close> accepts any value carrying __close: tables and userdata (a file handle is userdata)
+    LValue val(TValue(val_u64), vtype);
     LTable *mt = nullptr;
     if (val.type == Table)
         mt = tbl_metatable(static_cast<LTable *>(val.as_pointer()));
@@ -494,47 +537,115 @@ void LState::register_loaded_module(const std::string &name, const LValue &modul
 
 //------------------ LState::create_table — allocate a table
 LValue LState::create_table(size_t asize, size_t hsize) {
+    if (asize == 0 && hsize == 0) {
+        gc_maybe_collect();
+        std::vector<LTable *> *pool = !free_tables.empty() ? &free_tables : (!free_tables_big.empty() ? &free_tables_big : nullptr);
+        if (pool) {
+            LTable *rt = pool->back();
+            pool->pop_back();
+            if (!pool->empty()) {
+                const LTable *nf = pool->back();
+                __builtin_prefetch(reinterpret_cast<const char *>(nf), 1, 3);
+                __builtin_prefetch(reinterpret_cast<const char *>(nf) + 64, 1, 3);
+                __builtin_prefetch(reinterpret_cast<const char *>(nf) + 128, 1, 3);
+                __builtin_prefetch(reinterpret_cast<const char *>(nf) + 192, 1, 3);
+            }
+            const uint8_t prev_age = rt->age;
+            const uint16_t prev_flags = rt->flags;
+            if ((prev_flags & LFLAG_VM_ORIGIN) && clx_table_release_ptr)
+                clx_table_release_ptr(this, rt);
+            rt->metatable = nullptr;
+            rt->flags = static_cast<uint16_t>(
+                prev_flags & ~(LFLAG_COMPACT | LFLAG_WEAK | LFLAG_SMALL_DYNAMIC | LFLAG_TABLE_META_MASK));
+            if (rt->shape && rt->shape != table_shape_root())
+                table_clear_props(rt, rt->shape->slot_count);
+            rt->shape = table_shape_root();
+            rt->prop_version = 0;
+            if (rt->ext)
+                table_ext_reset_reuse(rt->ext, (prev_flags & LFLAG_TABLE_META_MASK) != 0);
+            if (rt->array) {
+                if (rt->array == rt->small_array) {
+                    rt->array = nullptr;
+                    rt->array_types = nullptr;
+                } else {
+                    table_free_array(rt->array, rt->array_types, rt->small_array);
+                }
+            }
+            rt->array_size = 0;
+            rt->array_cap = 0;
+            rt->array_lim = 0;
+            allocated_bytes += table_alloc_bytes(rt);
+            allocated_bytes += table_heap_bytes(rt);
+            rt->type = static_cast<uint8_t>(Table);
+            rt->marked = 0;
+            rt->age = AGE_YOUNG;
+            if (prev_age != AGE_YOUNG && (gc_phase == GCPhase::Sweeping || gc_minor_active)) {
+                rt->flags |= LFLAG_GC_PIN;
+                gc_pinned.push(rt);
+            }
+            rt->next = allocated_objects;
+            allocated_objects = rt;
+            gc_recent.push(rt);
+            gc_birth_mark(rt);
+            object_count++;
+            return LValue(Table, rt);
+        }
+        goto create_table_generic;
+    }
+create_table_generic:
     gc_maybe_collect();
 
     LTable *t;
+    //------------------ an empty table keeps its dense property slots inline: a compact table only pays off when the creation already has array items (or a requested hash size)
+    const bool want_compact = (hsize == 0 && asize > 0);
     //------------------ size-segregated pool pop: a sized creation reuses a big-buffer table, a size-unknown one takes a small
-    bool want_big = (asize > 0);
-    LTable **pool = want_big ? &free_tables_big : &free_tables;
-    if (!*pool)
-        pool = want_big ? &free_tables : &free_tables_big;
-    bool recycled_tbl = (*pool != nullptr);
-    uint8_t prev_age_tbl = recycled_tbl ? (*pool)->age : AGE_YOUNG;
-    if (*pool) {
-        t = *pool;
-        *pool = static_cast<LTable *>((*pool)->next);
+    bool want_big = false;
+    std::vector<LTable *> *pool = nullptr;
+    if (want_compact) {
+        pool = &free_tables_compact;
+    } else {
+        want_big = (asize > 0);
+        pool = want_big ? &free_tables_big : &free_tables;
+        if (pool->empty())
+            pool = want_big ? &free_tables : &free_tables_big;
+    }
+    bool recycled_tbl = !pool->empty();
+    uint8_t prev_age_tbl = recycled_tbl ? pool->back()->age : AGE_YOUNG;
+    if (recycled_tbl) {
+        t = pool->back();
+        pool->pop_back();
+        if (!pool->empty()) {
+            const LTable *nf = pool->back();
+            __builtin_prefetch(reinterpret_cast<const char *>(nf), 1, 3);
+            __builtin_prefetch(reinterpret_cast<const char *>(nf) + 64, 1, 3);
+            __builtin_prefetch(reinterpret_cast<const char *>(nf) + 128, 1, 3);
+            __builtin_prefetch(reinterpret_cast<const char *>(nf) + 192, 1, 3);
+        }
         //------------------ a recycled table must not still pin a VM table it was copied from
-        if (clx_table_release_ptr && t->ext && t->ext->vm_origin >= 0)
+        const uint16_t prev_flags_g = t->flags;
+        if ((prev_flags_g & LFLAG_VM_ORIGIN) && clx_table_release_ptr)
             clx_table_release_ptr(this, t);
-        if (!want_big && t->array && t->array != t->small_array) {
+        if (!want_compact && !want_big && t->array && t->array != t->small_array) {
             //------------------ small creation drew big (small list drained): free the array it will never use instead of parking it
             table_free_array(t->array, t->array_types, t->small_array);
             t->array_cap = 0;
         }
+        t->metatable = nullptr;
+        if (want_compact)
+            t->flags = static_cast<uint16_t>((prev_flags_g & ~(LFLAG_WEAK | LFLAG_SMALL_DYNAMIC | LFLAG_TABLE_META_MASK)) | LFLAG_COMPACT);
+        else
+            t->flags = static_cast<uint16_t>(prev_flags_g & ~(LFLAG_COMPACT | LFLAG_WEAK | LFLAG_SMALL_DYNAMIC | LFLAG_TABLE_META_MASK));
+        if (t->shape && t->shape != table_shape_root())
+            table_clear_props(t, t->shape->slot_count);
+        t->shape = table_shape_root();
+        t->prop_version = 0;
         if (t->ext) {
-            if (!t->ext->entries)
-                t->ext->hash_size = 0;
-            t->ext->hash_count = 0;
-            t->ext->hash_tombs = 0;
-            t->ext->hash_version++;
-            t->ext->metatable = nullptr;
-            if (t->ext->entries) {
-                for (size_t i = 0; i < t->ext->hash_size; ++i) {
-                    t->ext->entries[i].key.payload.u64 = HASH_EMPTY;
-                    t->ext->entries[i].ktype = Nil;
-                }
-                if (t->ext->hash_bitmap)
-                    std::memset(t->ext->hash_bitmap, 0, ((t->ext->hash_size + 63) / 64) * sizeof(uint64_t));
-            }
+            table_ext_reset_reuse(t->ext, (prev_flags_g & LFLAG_TABLE_META_MASK) != 0);
         }
-        allocated_bytes += sizeof(LTable);
+        allocated_bytes += table_alloc_bytes(t);
     } else {
-        t = slab_alloc_table();
-        allocated_bytes += sizeof(LTable);
+        t = slab_alloc_table(want_compact);
+        allocated_bytes += table_alloc_bytes(t);
     }
 
     if (asize > 0) {
@@ -558,7 +669,10 @@ LValue LState::create_table(size_t asize, size_t hsize) {
             t->array_cap = asize;
         }
     } else {
+        table_free_array(t->array, t->array_types, t->small_array);
         t->array_size = 0;
+        t->array_cap = 0;
+        t->flags &= ~LFLAG_SMALL_DYNAMIC;
     }
     t->array_lim = 0;
 
@@ -579,6 +693,7 @@ LValue LState::create_table(size_t asize, size_t hsize) {
     t->next = allocated_objects;
     allocated_objects = t;
     gc_recent.push(t);
+    gc_birth_mark(t);
 
     object_count++;
     return LValue(Table, t);
@@ -595,6 +710,8 @@ clx::LValue clx::LState::create_closure(CFunctionType func, LTable *env, std::ve
         f = free_functions;
         free_functions = static_cast<LCFunction *>(free_functions->next);
         f->func = std::move(func);
+        f->lua_body = false;
+        f->fast_unwind_safe = false;
         f->env = env ? env : _G;
         f->marked = 0;
         f->gc_cells = std::move(gc_cells);
@@ -607,6 +724,11 @@ clx::LValue clx::LState::create_closure(CFunctionType func, LTable *env, std::ve
 
     auto *fnptr = f->func.target<MultiValue (*)(LState *, const LValue *, size_t)>();
     f->direct = fnptr ? *fnptr : nullptr;
+    f->box = f->func.box.get();
+    f->invoke = f->func.invoke;
+    f->invoke_one = f->func.invoke_one;
+    f->box_free = nullptr;
+    f->lua_body = false;
     f->self_ref = LValue();
     f->type = static_cast<uint8_t>(Function);
     f->marked = 0;
@@ -619,6 +741,59 @@ clx::LValue clx::LState::create_closure(CFunctionType func, LTable *env, std::ve
     f->next = allocated_objects;
     allocated_objects = f;
     gc_recent.push(f);
+    gc_birth_mark(f);
+    object_count++;
+    return clx::LValue(Function, f);
+}
+
+clx::LValue clx::LState::create_closure_lua(
+    CFunctionType func, LTable *env, std::vector<LUpValue> gc_cells, bool fast_unwind_safe) {
+    LValue fn = create_closure(std::move(func), env, std::move(gc_cells));
+    LCFunction *f = static_cast<LCFunction *>(fn.as_pointer());
+    f->lua_body = true;
+    f->fast_unwind_safe = fast_unwind_safe;
+    return fn;
+}
+
+clx::LValue clx::LState::create_native_closure(
+    void *state, CFunctionType::InvokeFn invoke, void (*state_free)(void *)) {
+    gc_maybe_collect();
+
+    LCFunction *f;
+    bool recycled_fn = (free_functions != nullptr);
+    uint8_t prev_age_fn = recycled_fn ? free_functions->age : AGE_YOUNG;
+    if (free_functions) {
+        f = free_functions;
+        free_functions = static_cast<LCFunction *>(free_functions->next);
+        if (free_functions)
+            __builtin_prefetch(free_functions, 1, 3);
+        f->env = _G;
+        f->marked = 0;
+        f->gc_cells.clear();
+    } else {
+        f = new LCFunction(CFunctionType());
+        f->env = _G;
+        allocated_bytes += sizeof(LCFunction);
+    }
+    f->direct = nullptr;
+    f->box = state;
+    f->invoke = invoke;
+    f->invoke_one = nullptr;
+    f->box_free = state_free;
+    f->lua_body = false;
+    f->fast_unwind_safe = false;
+    f->self_ref = LValue();
+    f->type = static_cast<uint8_t>(Function);
+    f->marked = 0;
+    f->age = AGE_YOUNG;
+    if (recycled_fn && prev_age_fn != AGE_YOUNG && (gc_phase == GCPhase::Sweeping || gc_minor_active)) {
+        f->flags |= LFLAG_GC_PIN;
+        gc_pinned.push(f);
+    }
+    f->next = allocated_objects;
+    allocated_objects = f;
+    gc_recent.push(f);
+    gc_birth_mark(f);
     object_count++;
     return clx::LValue(Function, f);
 }
@@ -640,7 +815,9 @@ LValue newuserdata(LState *L, size_t size) {
 
     ud->next = L->allocated_objects;
     L->allocated_objects = ud;
+    L->live_userdata.insert(ud);
     L->gc_recent.push(ud);
+    L->gc_birth_mark(ud);
     L->object_count++;
     L->allocated_bytes += sizeof(LUserdata) + size;
     return LValue(UserData, ud);
@@ -664,6 +841,15 @@ void set_global(LState *L, const char *name, const LValue &val) {
 //------------------ open — create Lua state
 extern thread_local LState *clx_current_L;
 thread_local LState *clx_current_L = nullptr;
+
+thread_local uint32_t clx_chain_epoch = 1;
+thread_local LShapeLookupCacheEntry clx_shape_lookup_cache[LSHAPE_LOOKUP_CACHE] = {};
+
+//------------------ next_table_ext_id: one process-wide serial for table ext method-cache identities
+static std::atomic<uint64_t> table_ext_serial{1};
+uint64_t next_table_ext_id() {
+    return table_ext_serial.fetch_add(1, std::memory_order_relaxed);
+}
 
 //------------------ open_bare: create a Lua state without registering any std library, for filtered registration
 LState *open_bare(int argc, char *argv[]) {

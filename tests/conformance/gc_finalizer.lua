@@ -142,6 +142,59 @@ else
     collectgarbage("collect")
     assert_eq(survived, true, "an error inside __gc does not escape the collection")
 
+    for _, mode in ipairs({ "generational", "incremental" }) do
+        local observed = nil
+        do
+            local parent = setmetatable({}, {
+                __gc = function(self)
+                    local churn = {}
+                    for i = 1, 256 do
+                        churn[i] = { value = "recycled" }
+                    end
+                    observed = self.child and self.child.value
+                end
+            })
+            parent.child = { value = "original" }
+        end
+        collectgarbage(mode)
+        collectgarbage("collect")
+        assert_eq(observed, "original", "finalizable child stays alive until __gc in " .. mode .. " mode")
+    end
+
+    for _, mode in ipairs({ "generational", "incremental" }) do
+        local runs = 0
+        local resurrected = nil
+        do
+            local mt = {
+                __gc = function(self)
+                    runs = runs + 1
+                    resurrected = self
+                end
+            }
+            local t = setmetatable({ "resurrected" }, mt)
+            t = nil
+        end
+        collectgarbage(mode)
+        collectgarbage("collect")
+        assert_eq(runs, 1, "resurrecting finalizer runs once in " .. mode .. " mode")
+        assert_eq(resurrected and resurrected[1], "resurrected",
+            "resurrected object keeps its contents in " .. mode .. " mode")
+        assert_eq(resurrected and getmetatable(resurrected) ~= nil, true,
+            "resurrected object keeps its metatable in " .. mode .. " mode")
+        local churn = {}
+        for i = 1, 256 do
+            churn[i] = { marker = "recycled" }
+        end
+        assert_eq(resurrected and resurrected[1], "resurrected",
+            "resurrected object is not recycled in " .. mode .. " mode")
+        resurrected[1] = "kept"
+        collectgarbage("collect")
+        assert_eq(runs, 1, "resurrected object does not finalize again in " .. mode .. " mode")
+        assert_eq(resurrected[1], "kept", "resurrected object stays usable in " .. mode .. " mode")
+        resurrected = nil
+        collectgarbage("collect")
+    end
+
     local marker = os.tmpname()
     local function run_child(mode)
         os.remove(marker)

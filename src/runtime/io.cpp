@@ -36,7 +36,10 @@ struct FileUd {
     bool close_on_gc;
     bool is_pipe;
     bool is_std;
+    uint64_t magic;
 };
+
+static constexpr uint64_t kFileUdMagic = 0x434C5846494C4555ULL;
 
 //------------------ cannot_close_std: stock's answer to io.close on stdin/stdout/stderr
 static inline MultiValue cannot_close_std(LState *L) {
@@ -185,18 +188,26 @@ static void outbuf_flush_all() {
         outbuf_flush_ent(&out_bufs[i]);
 }
 
-struct LinesIterUd {
-    FileUd *f;
-    char buf[4096];
-};
+static FileUd *file_from_value(LState *L, const LValue &v) {
+    if (v.type != UserData)
+        return nullptr;
+    LUserdata *ud = static_cast<LUserdata *>(v.as_pointer());
+    if (!ud || ud->size != sizeof(FileUd))
+        return nullptr;
+    if (!L->io_file_metatable || ud->metatable != L->io_file_metatable)
+        return nullptr;
+    FileUd *f = static_cast<FileUd *>(ud->data());
+    if (f->magic != kFileUdMagic)
+        return nullptr;
+    return f;
+}
 
 static FileUd *as_file(LState *L, const LValue &v, const char *fname = "io.read") {
     if (v.type != UserData)
         throw_runtime_error(bad_arg_msg(L, 1, fname, std::string("FILE* expected, got ") + stock_type_name(v)));
-    LUserdata *ud = static_cast<LUserdata *>(v.as_pointer());
-    if (ud->size < sizeof(FileUd))
+    FileUd *f = file_from_value(L, v);
+    if (!f)
         throw_runtime_error(bad_arg_msg(L, 1, fname, "FILE* expected"));
-    FileUd *f = static_cast<FileUd *>(ud->data());
     if (!f->fp && !f->is_pipe)
         throw_runtime_error("attempt to use a closed file");
     return f;
@@ -280,39 +291,37 @@ static ReadFmt match_read_fmt(const char *fmt, int64_t *count) {
     }
 }
 
-//------------------ the iterator holds its state and formats in traced gc cells, so `local it = f:lines(); it()` reads a line
+//------------------ the iterator holds the file handle and formats in traced gc cells, so the file stays alive
 
 static bool take_stream_error(LState *L, FileUd *f, MultiValue &out);
 static MultiValue file_read_args(
     LState *L, FileUd *f, const LValue *a, size_t c, bool lenient, const char *fname, bool raise_on_error);
 
 static LValue make_lines_iter(LState *L, const LValue &file_val, const LValue *fmts, size_t nfmts, bool close_at_eof) {
-    FileUd *f = as_file(L, file_val, "lines");
-    LValue ud_val = newuserdata(L, sizeof(LinesIterUd));
-    LUserdata *u = static_cast<LUserdata *>(ud_val.as_pointer());
-    LinesIterUd *ud = static_cast<LinesIterUd *>(u->data());
-    ud->f = f;
-
-    RootRange rr(L, &ud_val, 1);
+    (void)as_file(L, file_val, "lines");
+    LValue rooted_file = file_val;
+    RootRange rr(L, &rooted_file, 1);
     std::vector<LUpValue> cells;
-    cells.push_back(std::make_shared<LValue>(ud_val));
+    cells.reserve(nfmts + 1);
+    cells.push_back(make_upvalue(rooted_file));
     for (size_t i = 0; i < nfmts; ++i)
-        cells.push_back(std::make_shared<LValue>(fmts[i]));
+        cells.push_back(make_upvalue(fmts[i]));
 
     auto iter = [cells, close_at_eof](LState *L, const LValue *, size_t) -> MultiValue {
-        LUserdata *u = static_cast<LUserdata *>(cells[0]->as_pointer());
-        LinesIterUd *ud = static_cast<LinesIterUd *>(u->data());
-        if (!ud->f->fp)
+        FileUd *f = file_from_value(L, *cells[0]);
+        if (!f)
+            throw_runtime_error(bad_arg_msg(L, 1, "lines", "FILE* expected"));
+        if (!f->fp)
             throw_runtime_error("file is already closed");
         std::vector<LValue> read_args(cells.size());
         for (size_t i = 0; i < cells.size(); ++i)
             read_args[i] = *cells[i];
-        MultiValue result = file_read_args(L, ud->f, read_args.data(), read_args.size(), false, "lines", true);
+        MultiValue result = file_read_args(L, f, read_args.data(), read_args.size(), false, "lines", true);
         //------------------ stock's io.lines(filename) iterator closes the file itself once a read fails
-        if (close_at_eof && result.count > 0 && result[0].type == Nil && ud->f->fp) {
-            outbuf_drop_fp(ud->f->fp);
-            std::fclose(ud->f->fp);
-            ud->f->fp = nullptr;
+        if (close_at_eof && result.count > 0 && result[0].type == Nil && f->fp) {
+            outbuf_drop_fp(f->fp);
+            std::fclose(f->fp);
+            f->fp = nullptr;
         }
         return result;
     };
@@ -539,10 +548,9 @@ static FILE *open_or_throw(const char *filename, const char *mode) {
 static MultiValue file_tostring(LState *L, const LValue *a, size_t c) {
     if (c < 1 || a[0].type != UserData)
         return MultiValue();
-    LUserdata *ud = static_cast<LUserdata *>(a[0].as_pointer());
-    if (ud->size < sizeof(FileUd))
+    FileUd *f = file_from_value(L, a[0]);
+    if (!f)
         return MultiValue();
-    FileUd *f = static_cast<FileUd *>(ud->data());
     if (!f->fp)
         return MultiValue(LValue(L->intern_string("file (closed)")));
     char buf[64];
@@ -550,23 +558,31 @@ static MultiValue file_tostring(LState *L, const LValue *a, size_t c) {
     return MultiValue(LValue(L->intern_string(buf)));
 }
 
-static LValue make_file(LState *L, FILE *fp, bool close_on_gc, bool is_pipe = false) {
-    LUserdata *ud = static_cast<LUserdata *>(newuserdata(L, sizeof(FileUd)).as_pointer());
-    FileUd *f = static_cast<FileUd *>(ud->data());
-    f->fp = fp;
-    f->close_on_gc = close_on_gc;
-    f->is_pipe = is_pipe;
-    f->is_std = false;
+static void close_file_on_gc(FileUd *f) {
+    if (f->fp && f->close_on_gc) {
+        outbuf_drop_fp(f->fp);
+        if (f->is_pipe)
+            pclose(f->fp);
+        else
+            fclose(f->fp);
+        f->fp = nullptr;
+    }
+}
 
-    LTable *mt = static_cast<LTable *>(L->create_table().as_pointer());
-    LValue file_mt(Table, mt);
-    L->root_value(LValue(UserData, ud));
-    L->root_value(file_mt);
+//------------------ get_file_metatable: one shared FILE* metatable per state, so userdata identity is checkable
+static LTable *get_file_metatable(LState *L) {
+    if (L->io_file_metatable)
+        return L->io_file_metatable;
+    LValue mt_val = L->create_table();
+    RootRange rr(L, &mt_val, 1);
+    LTable *mt = static_cast<LTable *>(mt_val.as_pointer());
 
     auto meth_close = [](LState *L, const LValue *a, size_t c) -> MultiValue {
         if (c < 1)
             throw_runtime_error(bad_arg_msg(L, 1, "close", "FILE* expected, got no value"));
-        FileUd *f = as_file(L, a[0]);
+        FileUd *f = as_file(L, a[0], "close");
+        if (f->is_std)
+            return cannot_close_std(L);
         if (!f->fp)
             return MultiValue(clx::boolean(true));
         outbuf_drop_fp(f->fp);
@@ -587,7 +603,9 @@ static LValue make_file(LState *L, FILE *fp, bool close_on_gc, bool is_pipe = fa
     };
 
     auto meth_flush = [](LState *L, const LValue *a, size_t c) -> MultiValue {
-        FileUd *f = as_file(L, a[0]);
+        if (c < 1)
+            throw_runtime_error(bad_arg_msg(L, 1, "flush", "FILE* expected, got no value"));
+        FileUd *f = as_file(L, a[0], "flush");
         outbuf_flush_fp(f->fp);
         if (fflush(f->fp) != 0) {
             char buf[128];
@@ -600,15 +618,21 @@ static LValue make_file(LState *L, FILE *fp, bool close_on_gc, bool is_pipe = fa
     auto meth_lines = [](LState *L, const LValue *a, size_t c) -> MultiValue {
         if (c > 251)
             throw_runtime_error(bad_arg_msg(L, 252, "lines", "too many arguments"));
+        if (c < 1)
+            throw_runtime_error(bad_arg_msg(L, 1, "lines", "FILE* expected, got no value"));
         return make_lines_iter(L, a[0], c > 1 ? a + 1 : nullptr, c > 1 ? c - 1 : 0, false);
     };
 
     auto meth_read = [](LState *L, const LValue *a, size_t c) -> MultiValue {
-        return file_read_args(L, as_file(L, a[0]), a, c, false, "read", false);
+        if (c < 1)
+            throw_runtime_error(bad_arg_msg(L, 1, "read", "FILE* expected, got no value"));
+        return file_read_args(L, as_file(L, a[0], "read"), a, c, false, "read", false);
     };
 
     auto meth_seek = [](LState *L, const LValue *a, size_t c) -> MultiValue {
-        FileUd *f = as_file(L, a[0]);
+        if (c < 1)
+            throw_runtime_error(bad_arg_msg(L, 1, "seek", "FILE* expected, got no value"));
+        FileUd *f = as_file(L, a[0], "seek");
         outbuf_flush_fp(f->fp);
         const char *whence = "cur";
         if (c >= 2 && a[1].type != Nil)
@@ -632,7 +656,9 @@ static LValue make_file(LState *L, FILE *fp, bool close_on_gc, bool is_pipe = fa
     };
 
     auto meth_setvbuf = [](LState *L, const LValue *a, size_t c) -> MultiValue {
-        FileUd *f = as_file(L, a[0]);
+        if (c < 1)
+            throw_runtime_error(bad_arg_msg(L, 1, "setvbuf", "FILE* expected, got no value"));
+        FileUd *f = as_file(L, a[0], "setvbuf");
         if (c < 2)
             throw_runtime_error(bad_arg_msg(L, 2, "io.setvbuf", "string expected, got no value"));
         const char *mode = check_string(L, a[1]);
@@ -661,7 +687,9 @@ static LValue make_file(LState *L, FILE *fp, bool close_on_gc, bool is_pipe = fa
     };
 
     auto meth_write = [](LState *L, const LValue *a, size_t c) -> MultiValue {
-        FileUd *f = as_file(L, a[0]);
+        if (c < 1)
+            throw_runtime_error(bad_arg_msg(L, 1, "write", "FILE* expected, got no value"));
+        FileUd *f = as_file(L, a[0], "write");
         file_write_args(L, f, a, c);
         //------------------ writes are buffered above, so the handle is flushed before an error return can be reported
         outbuf_flush_fp(f->fp);
@@ -672,34 +700,54 @@ static LValue make_file(LState *L, FILE *fp, bool close_on_gc, bool is_pipe = fa
     };
 
     auto meth_gc = [](LState *L, const LValue *a, size_t c) -> MultiValue {
-        if (c < 1 || a[0].type != UserData)
+        if (c < 1)
+            throw_runtime_error(bad_arg_msg(L, 1, "__gc", "FILE* expected, got no value"));
+        FileUd *f = file_from_value(L, a[0]);
+        if (f)
+            close_file_on_gc(f);
+        return MultiValue();
+    };
+
+    //------------------ stock binds __close to f_gc, a no-op on a closed handle, so closing twice must not raise
+    auto meth_close_guard = [](LState *L, const LValue *a, size_t c) -> MultiValue {
+        if (c < 1)
             return MultiValue();
-        LUserdata *ud = static_cast<LUserdata *>(a[0].as_pointer());
-        if (ud->size < sizeof(FileUd))
+        FileUd *f = file_from_value(L, a[0]);
+        if (!f)
             return MultiValue();
-        FileUd *f = static_cast<FileUd *>(ud->data());
-        if (f->fp && f->close_on_gc) {
-            outbuf_drop_fp(f->fp);
-            if (f->is_pipe)
-                pclose(f->fp);
-            else
-                fclose(f->fp);
-            f->fp = nullptr;
+        if (f->is_std) {
+            if (!f->fp && !f->is_pipe)
+                return MultiValue();
+            return cannot_close_std(L);
         }
+        close_file_on_gc(f);
         return MultiValue();
     };
 
     mt->bind_all(L,
         { { "close", meth_close }, { "flush", meth_flush }, { "lines", meth_lines }, { "read", meth_read },
             { "seek", meth_seek }, { "setvbuf", meth_setvbuf }, { "write", meth_write }, { "__gc", meth_gc },
-            { "__close", meth_gc }, { "__tostring", file_tostring } });
+            { "__close", meth_close_guard }, { "__tostring", file_tostring } });
     mt->settable(LValue(L->intern_string("__name")), LValue::istr("FILE*", 5));
     mt->settable(LValue(L->intern_string("__index")), LValue(Table, mt));
+    L->io_file_metatable = mt;
+    return mt;
+}
+
+static LValue make_file(LState *L, FILE *fp, bool close_on_gc, bool is_pipe = false) {
+    LValue ud_val = newuserdata(L, sizeof(FileUd));
+    LUserdata *ud = static_cast<LUserdata *>(ud_val.as_pointer());
+    FileUd *f = static_cast<FileUd *>(ud->data());
+    f->fp = fp;
+    f->close_on_gc = close_on_gc;
+    f->is_pipe = is_pipe;
+    f->is_std = false;
+    f->magic = kFileUdMagic;
+    RootRange rr(L, &ud_val, 1);
+    LTable *mt = get_file_metatable(L);
     ud->metatable = mt;
     meta_ud_list_add(L, ud);
-    L->unroot_value(LValue(UserData, ud));
-    L->unroot_value(file_mt);
-    return LValue(UserData, ud);
+    return ud_val;
 }
 
 //------------------ the standard handles are process singletons: io.stdin must be the very userdata the default slot holds
@@ -709,96 +757,21 @@ static LValue get_std_file(LState *L, FILE *fp) {
     LValue *slot = (fp == stdin) ? &std_file_slots[0] : (fp == stdout) ? &std_file_slots[1] : &std_file_slots[2];
     if (slot->type == UserData)
         return *slot;
-    LUserdata *ud = static_cast<LUserdata *>(newuserdata(L, sizeof(FileUd)).as_pointer());
+    LValue ud_val = newuserdata(L, sizeof(FileUd));
+    LUserdata *ud = static_cast<LUserdata *>(ud_val.as_pointer());
     FileUd *f = static_cast<FileUd *>(ud->data());
     f->fp = fp;
     f->close_on_gc = false;
     f->is_pipe = false;
     f->is_std = true;
-
-    LTable *mt = static_cast<LTable *>(L->create_table().as_pointer());
-    LValue file_mt(Table, mt);
-    L->root_value(LValue(UserData, ud));
-    L->root_value(file_mt);
-
-    auto meth_close = [](LState *L, const LValue *a, size_t c) -> MultiValue {
-        if (c < 1)
-            throw_runtime_error(bad_arg_msg(L, 1, "close", "FILE* expected, got no value"));
-        (void)a;
-        return cannot_close_std(L);
-    };
-
-    //------------------ stock binds __close to f_gc, a no-op on a closed handle, so closing twice must not raise
-    auto meth_close_guard = [](LState *L, const LValue *a, size_t c) -> MultiValue {
-        if (c < 1 || a[0].type != UserData)
-            return MultiValue();
-        LUserdata *u = static_cast<LUserdata *>(a[0].as_pointer());
-        if (u->size < sizeof(FileUd))
-            return MultiValue();
-        FileUd *f = static_cast<FileUd *>(u->data());
-        if (!f->fp && !f->is_pipe)
-            return MultiValue();
-        return cannot_close_std(L);
-    };
-
-    auto meth_flush = [](LState *L, const LValue *a, size_t c) -> MultiValue {
-        LUserdata *u = static_cast<LUserdata *>(a[0].as_pointer());
-        FileUd *f = static_cast<FileUd *>(u->data());
-        outbuf_flush_fp(f->fp);
-        fflush(f->fp);
-        return MultiValue(boolean(true));
-    };
-
-    auto meth_lines = [](LState *L, const LValue *a, size_t c) -> MultiValue {
-        if (c > 251)
-            throw_runtime_error(bad_arg_msg(L, 252, "lines", "too many arguments"));
-        return make_lines_iter(L, a[0], c > 1 ? a + 1 : nullptr, c > 1 ? c - 1 : 0, false);
-    };
-
-    auto meth_read = [](LState *L, const LValue *a, size_t c) -> MultiValue {
-        FileUd *f = static_cast<FileUd *>(static_cast<LUserdata *>(a[0].as_pointer())->data());
-        return file_read_args(L, f, a, c, false, "read", false);
-    };
-
-    auto meth_seek = [](LState *L, const LValue *a, size_t c) -> MultiValue {
-        FileUd *f = static_cast<FileUd *>(static_cast<LUserdata *>(a[0].as_pointer())->data());
-        const char *whence = "cur";
-        if (c >= 2 && a[1].type != Nil)
-            whence = check_string(L, a[1]);
-        int origin = SEEK_CUR;
-        if (std::strcmp(whence, "set") == 0)
-            origin = SEEK_SET;
-        else if (std::strcmp(whence, "cur") == 0)
-            origin = SEEK_CUR;
-        else if (std::strcmp(whence, "end") == 0)
-            origin = SEEK_END;
-        int64_t offset = 0;
-        if (c >= 3 && a[2].type != Nil)
-            offset = check_integer(L, a[2]);
-        outbuf_flush_fp(f->fp);
-        if (std::fseek(f->fp, offset, origin) != 0) {
-            int en = errno;
-            return MultiValue({ LValue(), LValue(L->intern_string(std::strerror(en))), clx::integer(en) });
-        }
-        return MultiValue(integer(static_cast<int64_t>(std::ftell(f->fp))));
-    };
-
-    auto meth_write = [](LState *L, const LValue *a, size_t c) -> MultiValue {
-        FileUd *f = static_cast<FileUd *>(static_cast<LUserdata *>(a[0].as_pointer())->data());
-        file_write_args(L, f, a, c, true);
-        return MultiValue(a[0]);
-    };
-
-    mt->bind_all(L,
-        { { "close", meth_close }, { "flush", meth_flush }, { "lines", meth_lines }, { "read", meth_read },
-            { "seek", meth_seek }, { "write", meth_write }, { "__close", meth_close_guard },
-            { "__tostring", file_tostring } });
-    mt->settable(LValue(L->intern_string("__name")), LValue::istr("FILE*", 5));
-    mt->settable(LValue(L->intern_string("__index")), LValue(Table, mt));
+    f->magic = kFileUdMagic;
+    RootRange rr(L, &ud_val, 1);
+    LTable *mt = get_file_metatable(L);
     ud->metatable = mt;
     meta_ud_list_add(L, ud);
     //------------------ the cached singleton keeps its own root: unrooting it would leave the slot pointing at collected userdata
-    *slot = LValue(UserData, ud);
+    L->root_value(ud_val);
+    *slot = ud_val;
     return *slot;
 }
 
@@ -812,6 +785,8 @@ static void set_default(LState *L, LValue &slot, const LValue &v) {
     }
     slot = v;
 }
+
+static FileUd *default_file(LState *L, const LValue &slot, const char *which);
 
 //------------------ open_mode_valid: stock's l_checkmode — [rwa], an optional '+', then only 'b'
 static bool open_mode_valid(const char *mode) {
@@ -846,7 +821,7 @@ static MultiValue io_close(LState *L, const LValue *args, size_t count) {
     if (count == 0 || args[0].type == Nil) {
         if (default_output.type == UserData) {
             LValue a = default_output;
-            FileUd *f = as_file(L, a);
+            FileUd *f = as_file(L, a, "io.close");
             if (f->is_std)
                 return cannot_close_std(L);
             if (f->fp) {
@@ -857,7 +832,7 @@ static MultiValue io_close(LState *L, const LValue *args, size_t count) {
         }
         return MultiValue(boolean(true));
     }
-    FileUd *f = as_file(L, args[0]);
+    FileUd *f = as_file(L, args[0], "io.close");
     if (f->is_std)
         return cannot_close_std(L);
     if (f->fp) {
@@ -870,10 +845,10 @@ static MultiValue io_close(LState *L, const LValue *args, size_t count) {
 
 static MultiValue io_flush(LState *L, const LValue *args, size_t count) {
     if (default_output.type == UserData) {
-        LUserdata *u = static_cast<LUserdata *>(default_output.as_pointer());
-        FileUd *f = static_cast<FileUd *>(u->data());
+        FileUd *f = default_file(L, default_output, "output");
         outbuf_flush_fp(f->fp);
-        fflush(f->fp);
+        if (f->fp)
+            fflush(f->fp);
     } else {
         outbuf_flush_fp(stdout);
         fflush(stdout);
@@ -888,6 +863,7 @@ static MultiValue io_input(LState *L, const LValue *args, size_t count) {
         return MultiValue(default_input);
     }
     if (args[0].type == UserData) {
+        (void)as_file(L, args[0], "io.input");
         set_default(L, default_input, args[0]);
     } else if (args[0].type == String) {
         const char *filename = args[0].as_string();
@@ -924,6 +900,7 @@ static MultiValue io_output(LState *L, const LValue *args, size_t count) {
         return MultiValue(default_output);
     }
     if (args[0].type == UserData) {
+        (void)as_file(L, args[0], "io.output");
         set_default(L, default_output, args[0]);
     } else if (args[0].type == String) {
         const char *filename = args[0].as_string();
@@ -935,14 +912,9 @@ static MultiValue io_output(LState *L, const LValue *args, size_t count) {
 
 //------------------ default_file: the default input/output slot as a live FileUd, named even once closed
 static FileUd *default_file(LState *L, const LValue &slot, const char *which) {
-    if (slot.type == UserData) {
-        LUserdata *ud = static_cast<LUserdata *>(slot.as_pointer());
-        if (ud->size >= sizeof(FileUd)) {
-            FileUd *f = static_cast<FileUd *>(ud->data());
-            if (f->fp || f->is_pipe)
-                return f;
-        }
-    }
+    FileUd *f = file_from_value(L, slot);
+    if (f && (f->fp || f->is_pipe))
+        return f;
     throw_runtime_error(std::string("default ") + which + " file is closed");
 }
 
@@ -987,7 +959,7 @@ static MultiValue io_read(LState *L, const LValue *args, size_t count) {
             if (r == 0)
                 results.push_back(LValue());
             else
-                results.push_back(LValue(L->string_pool.intern_preallocated(mem + 16, h, r)));
+                results.push_back(LValue(L->intern_string_preallocated(mem + 16, h, r)));
         } else if (args[i].type == String) {
             int64_t count_opt = 0;
             ReadFmt rf = match_read_fmt(args[i].as_string(), &count_opt);
@@ -1026,7 +998,7 @@ static MultiValue io_read(LState *L, const LValue *args, size_t count) {
                 if (r == 0)
                     results.push_back(LValue());
                 else
-                    results.push_back(LValue(L->string_pool.intern_preallocated(mem + 16, h, r)));
+                    results.push_back(LValue(L->intern_string_preallocated(mem + 16, h, r)));
                 break;
             }
             case ReadFmt::Invalid:
@@ -1086,12 +1058,9 @@ static MultiValue io_popen(LState *L, const LValue *args, size_t count) {
 static MultiValue io_type(LState *L, const LValue *args, size_t count) {
     if (count == 0)
         return MultiValue(nil());
-    if (args[0].type != UserData)
+    FileUd *f = file_from_value(L, args[0]);
+    if (!f)
         return MultiValue(nil());
-    LUserdata *ud = static_cast<LUserdata *>(args[0].as_pointer());
-    if (ud->size < sizeof(FileUd))
-        return MultiValue(nil());
-    FileUd *f = static_cast<FileUd *>(ud->data());
     if (!f->fp)
         return MultiValue(string(L, "closed file"));
     return MultiValue(string(L, "file"));

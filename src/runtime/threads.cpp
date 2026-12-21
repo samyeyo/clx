@@ -11,7 +11,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -179,7 +178,7 @@ LValue create_thread(LState *L, const LValue &func, double stack_size) {
     bool recycled = (t != nullptr);
     uint8_t prev_age_th = recycled ? t->age : AGE_YOUNG;
 #if defined(_WIN32)
-    bool pooled_suspended = recycled && t->status == THREAD_SUSPENDED && t->fiber_started;
+    bool pooled_suspended = recycled && t->fiber && t->status == THREAD_SUSPENDED && t->fiber_started;
     bool pooled_tail_yield = pooled_suspended && t->yield_tail;
 #endif
     if (t) {
@@ -189,7 +188,7 @@ LValue create_thread(LState *L, const LValue &func, double stack_size) {
     }
     t->state = L;
     t->function = func;
-    t->stack_bytes = static_cast<size_t>(stack_size);
+    size_t requested_stack = static_cast<size_t>(stack_size);
     t->resume_args = MultiValue();
     t->yield_args = MultiValue();
     t->has_error = false;
@@ -213,34 +212,70 @@ LValue create_thread(LState *L, const LValue &func, double stack_size) {
     }
 
 #if defined(_WIN32)
-    if (recycled) {
-        if (t->fiber) {
-            L->free_fiber_threads--;
+    if (recycled && t->fiber) {
+        L->free_fiber_threads--;
+        if (t->stack_capacity != requested_stack) {
+            //------------------ a pooled fiber cannot be resized: discard it and create one with the new stack size
+            DeleteFiber(t->fiber);
+            t->fiber = nullptr;
+            t->fiber_started = false;
+            t->pre_unwind = false;
+            t->stack_low = nullptr;
+            t->stack_capacity = 0;
+        } else {
             t->pre_unwind = pooled_suspended;
             //------------------ a pooled suspended fiber resumes its old body, so a close is requested to unwind it to a known point;
             //------------------ a tail yield owes nothing but its return, and the trampoline loop discards that result anyway
             if (pooled_suspended && !pooled_tail_yield)
                 t->close_requested = true;
-        } else {
-            t->fiber = CreateFiber(static_cast<SIZE_T>(stack_size), fiber_trampoline, t);
         }
-    } else {
-        t->fiber = CreateFiber(static_cast<SIZE_T>(stack_size), fiber_trampoline, t);
     }
+    if (!t->fiber) {
+        t->fiber = CreateFiber(static_cast<SIZE_T>(requested_stack), fiber_trampoline, t);
+        t->fiber_started = false;
+        t->pre_unwind = false;
+        t->stack_low = nullptr;
+        t->stack_capacity = requested_stack;
+    }
+    t->stack_bytes = t->stack_capacity;
 #elif (defined(__APPLE__) || defined(__linux__)) && defined(__aarch64__)
-    if (!t->stack_memory)
-        t->stack_memory = new char[t->stack_bytes];
-    clx_coro_init(&t->ctx, t->stack_memory + t->stack_bytes, (void *)fiber_trampoline);
+    if (t->stack_memory && t->stack_capacity != requested_stack) {
+        delete[] t->stack_memory;
+        t->stack_memory = nullptr;
+        t->stack_capacity = 0;
+    }
+    if (!t->stack_memory) {
+        t->stack_memory = new char[requested_stack];
+        t->stack_capacity = requested_stack;
+    }
+    t->stack_bytes = t->stack_capacity;
+    clx_coro_init(&t->ctx, t->stack_memory + t->stack_capacity, (void *)fiber_trampoline);
 #elif defined(__linux__) && defined(__x86_64__)
-    if (!t->stack_memory)
-        t->stack_memory = new char[t->stack_bytes];
-    clx_coro_init(&t->ctx, t->stack_memory + t->stack_bytes, (void *)fiber_trampoline);
+    if (t->stack_memory && t->stack_capacity != requested_stack) {
+        delete[] t->stack_memory;
+        t->stack_memory = nullptr;
+        t->stack_capacity = 0;
+    }
+    if (!t->stack_memory) {
+        t->stack_memory = new char[requested_stack];
+        t->stack_capacity = requested_stack;
+    }
+    t->stack_bytes = t->stack_capacity;
+    clx_coro_init(&t->ctx, t->stack_memory + t->stack_capacity, (void *)fiber_trampoline);
 #else
+    if (t->stack_memory && t->stack_capacity != requested_stack) {
+        delete[] t->stack_memory;
+        t->stack_memory = nullptr;
+        t->stack_capacity = 0;
+    }
+    if (!t->stack_memory) {
+        t->stack_memory = new char[requested_stack];
+        t->stack_capacity = requested_stack;
+    }
+    t->stack_bytes = t->stack_capacity;
     getcontext(&t->ctx);
-    if (!t->stack_memory)
-        t->stack_memory = new char[static_cast<size_t>(stack_size)];
     t->ctx.uc_stack.ss_sp = t->stack_memory;
-    t->ctx.uc_stack.ss_size = static_cast<size_t>(stack_size);
+    t->ctx.uc_stack.ss_size = t->stack_capacity;
     t->ctx.uc_link = nullptr;
     makecontext(&t->ctx, fiber_trampoline, 0);
 #endif
@@ -248,6 +283,7 @@ LValue create_thread(LState *L, const LValue &func, double stack_size) {
     t->next = L->allocated_objects;
     L->allocated_objects = t;
     L->gc_recent.push(t);
+    L->gc_birth_mark(t);
     if (!recycled)
         L->object_count++;
     L->allocated_bytes += sizeof(LThread) + t->stack_bytes;

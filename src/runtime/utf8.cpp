@@ -219,14 +219,16 @@ static MultiValue utf8_codes(LState *L, const LValue *args, size_t count) {
     bool lax = (count >= 2) ? to_boolean(args[1]) : false;
     if (len > 0 && (((unsigned char)raw[0] & 0xC0) == 0x80))
         throw_runtime_error(bad_arg_msg(L, 1, "utf8.codes", "invalid UTF-8 code"));
-    const char *s = L->intern_string(raw, len);
+    LValue s_lv(L->intern_string(raw, len));
+    RootRange rr_s(L, &s_lv, 1);
     LValue u_lv = newuserdata(L, sizeof(CodesUd));
     RootRange rr(L, &u_lv, 1);
     LUserdata *u = static_cast<LUserdata *>(u_lv.as_pointer());
+    u->uservalue = s_lv;
     CodesUd *ud = static_cast<CodesUd *>(u->data());
     ud->pos = 0;
     ud->len = len;
-    ud->s = s;
+    ud->s = s_lv.as_string();
     ud->lax = lax;
     LValue func = L->create_closure(CFunctionType(codes_iter));
     return MultiValue({ func, u_lv, clx::nil() });

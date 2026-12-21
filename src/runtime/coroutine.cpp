@@ -75,7 +75,7 @@ static clx::MultiValue coroutine_wrap(clx::LState *L, const clx::LValue *args, s
     clx::LValue thread = clx::create_thread(L, args[0]);
     //------------------ a C++ lambda capture is invisible to the GC, so the thread also lives in a traced gc_cells entry
     clx::RootRange thread_root(L, &thread, 1);
-    auto cell = std::make_shared<clx::LValue>(thread);
+    auto cell = clx::make_upvalue(thread);
     return clx::MultiValue(
         L->create_closure([cell](LState *L2, const LValue *call_args, size_t call_arg_count) -> clx::MultiValue {
             const clx::LValue thread = *cell;

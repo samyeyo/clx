@@ -13,7 +13,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -25,10 +24,19 @@ void (*clx_mark_vm_proxies_ptr)(LState *clx_L, LState::GCStack &wl) = nullptr;
 void (*clx_free_vm_proxy_ptr)(LState *clx_L, LHeader *proxy) = nullptr;
 void (*clx_table_release_ptr)(LState *L, LTable *t) = nullptr;
 
+extern thread_local LState *clx_current_L;
+extern thread_local const LValue *clx_unwinding_error;
+
 //------------------ release_table -- drop a converted table's VM-side reference before it is recycled
 static void release_table(LState *L, LTable *t) {
-    if (clx_table_release_ptr && t->ext && t->ext->vm_origin >= 0)
+    const uint16_t fl = t->flags;
+    if ((fl & LFLAG_VM_ORIGIN) && clx_table_release_ptr)
         clx_table_release_ptr(L, t);
+    if ((fl & LFLAG_WEAK) && t->ext) {
+        t->ext->weak_mode = 0;
+        t->ext->weak_stamp = 0;
+        t->ext->weak_meta = nullptr;
+    }
 }
 
 #define GC_SUB(TAG, PTR, amt)                                                                                          \
@@ -44,7 +52,7 @@ static void release_table(LState *L, LTable *t) {
 static void gc_dispose_swept(LState *L, LHeader *curr) {
     auto &GC_SUB = L->allocated_bytes;
     (void)GC_SUB;
-    curr->flags &= ~(LFLAG_REMEMBERED | LFLAG_GC_PIN);
+    curr->flags &= ~(LFLAG_REMEMBERED | LFLAG_GC_PIN | LFLAG_FINALIZABLE);
     //------------------ old-byte accounting only changes when an OLD object dies: skip the size computation otherwise
     if (curr->age == AGE_OLD)
         L->gc_update_old_bytes(curr, AGE_OLD, AGE_YOUNG);
@@ -54,36 +62,42 @@ static void gc_dispose_swept(LState *L, LHeader *curr) {
     } else if (curr->type == static_cast<uint8_t>(Table)) {
         LTable *t = static_cast<LTable *>(curr);
         release_table(L, t);
-        if (tbl_metatable(t)) {
-            t->flags |= LFLAG_FINALIZABLE;
-            t->next = L->gc_finalizable;
-            L->gc_finalizable = t;
-        } else {
-            const size_t tbl_bytes = sizeof(LTable) + table_heap_bytes(t);
-            if (tbl_bytes > L->allocated_bytes)
-                L->allocated_bytes = 0;
-            else
-                L->allocated_bytes -= tbl_bytes;
-            if (t->ext) {
-                t->ext->hash_count = 0;
-                t->ext->hash_tombs = 0;
-            }
-            t->array_size = 0;
-            t->array_lim = 0;
-            //------------------ a table can lose its metatable, so LFLAG_GC_MARKED must not ride into the recycled table
-            t->flags &= ~LFLAG_GC_MARKED;
-            if (t->array && t->array != t->small_array) {
-                t->next = L->free_tables_big;
-                L->free_tables_big = t;
-            } else {
-                t->next = L->free_tables;
-                L->free_tables = t;
-            }
+        meta_list_remove(L, t);
+        const size_t tbl_bytes = table_alloc_bytes(t) + table_heap_bytes(t);
+        if (tbl_bytes > L->allocated_bytes)
+            L->allocated_bytes = 0;
+        else
+            L->allocated_bytes -= tbl_bytes;
+        if (t->ext && !(t->flags & (LFLAG_COMPACT | LFLAG_ARENA))) {
+            LTableExt *ex = t->ext;
+            t->ext = nullptr;
+            ex->free_next = L->free_exts;
+            L->free_exts = ex;
         }
+        t->array_size = 0;
+        t->array_lim = 0;
+        if (t->flags & LFLAG_GC_MARKED) {
+            if (L->gc_finalizer_marks)
+                --L->gc_finalizer_marks;
+        }
+        t->flags &= ~(LFLAG_GC_MARKED | LFLAG_FINALIZABLE);
+        if (t->flags & LFLAG_COMPACT)
+            L->free_tables_compact.push_back(t);
+        else if (t->array && t->array != t->small_array)
+            L->free_tables_big.push_back(t);
+        else
+            L->free_tables.push_back(t);
     } else if (curr->type == static_cast<uint8_t>(Function)) {
         LCFunction *f = static_cast<LCFunction *>(curr);
+        if (f->box_free) {
+            f->box_free(f->box);
+            f->box_free = nullptr;
+        }
         f->func = nullptr;
         f->direct = nullptr;
+        f->invoke = nullptr;
+        f->invoke_one = nullptr;
+        f->box = nullptr;
         f->env = nullptr;
         f->self_ref = LValue();
         f->gc_cells.clear();
@@ -108,90 +122,79 @@ static void gc_dispose_swept(LState *L, LHeader *curr) {
             if (th->fiber)
                 DeleteFiber(th->fiber);
             th->fiber = nullptr;
+            th->fiber_started = false;
+            th->stack_low = nullptr;
+            th->stack_capacity = 0;
         }
 #endif
         th->next = L->free_threads;
         L->free_threads = th;
     } else if (curr->type == static_cast<uint8_t>(UserData)) {
         LUserdata *ud = static_cast<LUserdata *>(curr);
-        if (ud->metatable) {
-            ud->next = L->gc_finalizable_ud;
-            L->gc_finalizable_ud = ud;
-        } else {
-            size_t ud_bytes = sizeof(LUserdata) + ud->size;
-            if (ud_bytes > L->allocated_bytes)
-                L->allocated_bytes = 0;
-            else
-                L->allocated_bytes -= ud_bytes;
-            delete[] reinterpret_cast<char *>(ud);
-        }
-    }
-}
-
-//------------------ gc_prune_meta_list: unlink dead metatabled tables in one O(N) pass; per-table removal would be O(M*N).
-
-static void gc_prune_meta_list(LState *L) {
-    LTable **pp = &L->metatabled_tables;
-    while (*pp) {
-        LTable *n = *pp;
-        if (n->flags & LFLAG_FINALIZABLE) {
-            *pp = n->ext->meta_next;
-            n->ext->meta_next = nullptr;
-            n->flags &= ~(LFLAG_META_LIST | LFLAG_FINALIZABLE);
-        } else {
-            pp = &n->ext->meta_next;
-        }
-    }
-}
-
-static void gc_drain_finalizables(LState *L) {
-    gc_prune_meta_list(L);
-    for (LTable *t = static_cast<LTable *>(L->gc_finalizable); t;) {
-        LTable *nx = static_cast<LTable *>(t->next);
-        meta_list_remove(L, t);
-        //------------------ a metatable alone does not finalize: only an object marked when __gc was installed runs it
-        if (t->flags & LFLAG_GC_MARKED)
-            L->invoke_gc_finalizer(t, "GC_Finalizer");
-        size_t t_bytes = sizeof(LTable) + table_heap_bytes(t);
-        if (t_bytes > L->allocated_bytes)
-            L->allocated_bytes = 0;
-        else
-            L->allocated_bytes -= t_bytes;
-        release_table(L, t);
-        table_free_array(t->array, t->array_types, t->small_array);
-        if (t->ext) {
-            table_free_hash(t->ext->entries, t->ext->hash_bitmap);
-            t->ext->hash_count = 0;
-            t->ext->hash_tombs = 0;
-            t->ext->hash_size = 0;
-            t->ext->metatable = nullptr;
-            t->ext->meta_next = nullptr;
-        }
-        t->array_size = t->array_cap = 0;
-        t->array_lim = 0;
-        t->flags &= ~(LFLAG_META_LIST | LFLAG_FINALIZABLE | LFLAG_GC_MARKED);
-        if (t->array && t->array != t->small_array) {
-            t->next = L->free_tables_big;
-            L->free_tables_big = t;
-        } else {
-            t->next = L->free_tables;
-            L->free_tables = t;
-        }
-        t = nx;
-    }
-    L->gc_finalizable = nullptr;
-    for (LUserdata *ud = static_cast<LUserdata *>(L->gc_finalizable_ud); ud;) {
-        LUserdata *nx = static_cast<LUserdata *>(ud->next);
         meta_ud_list_remove(L, ud);
-        if (ud->flags & LFLAG_GC_MARKED)
-            L->invoke_gc_finalizer(ud, "GC_Finalizer");
+        if (ud->flags & LFLAG_GC_MARKED) {
+            if (L->gc_finalizer_marks)
+                --L->gc_finalizer_marks;
+        }
         size_t ud_bytes = sizeof(LUserdata) + ud->size;
         if (ud_bytes > L->allocated_bytes)
             L->allocated_bytes = 0;
         else
             L->allocated_bytes -= ud_bytes;
+        L->live_userdata.erase(ud);
         delete[] reinterpret_cast<char *>(ud);
-        ud = nx;
+    }
+}
+
+//------------------ gc_queue_finalizable: move a dead finalizable object from the heap chain to its finalizer queue
+static void gc_queue_finalizable(LState *L, LHeader *h) {
+    if (h->type == static_cast<uint8_t>(Table)) {
+        LTable *t = static_cast<LTable *>(h);
+        t->next = L->gc_finalizable;
+        L->gc_finalizable = t;
+    } else if (h->type == static_cast<uint8_t>(UserData)) {
+        LUserdata *ud = static_cast<LUserdata *>(h);
+        ud->next = L->gc_finalizable_ud;
+        L->gc_finalizable_ud = ud;
+    }
+}
+
+//------------------ gc_restore_finalized: a finalized object is reachable until the next cycle decides it is garbage
+static void gc_restore_finalized(LState *L, LHeader *h) {
+    h->flags &= ~LFLAG_FINALIZABLE;
+    if (h->age == AGE_OLD) {
+        h->next = L->old_objects;
+        L->old_objects = h;
+    } else {
+        h->next = L->allocated_objects;
+        L->allocated_objects = h;
+    }
+}
+
+static void gc_drain_finalizables(LState *L) {
+    while (L->gc_finalizable) {
+        LTable *t = static_cast<LTable *>(L->gc_finalizable);
+        L->gc_finalizable = static_cast<LHeader *>(t->next);
+        //------------------ clear the registration before __gc, as udata2finalize does: a finalizer that reinstalls a __gc metatable arms the object again, and one that does not runs no second finalizer
+        bool finalize = (t->flags & LFLAG_GC_MARKED) != 0;
+        if (finalize && L->gc_finalizer_marks)
+            --L->gc_finalizer_marks;
+        t->flags &= ~(LFLAG_GC_MARKED | LFLAG_FINALIZABLE);
+        if (finalize)
+            L->invoke_gc_finalizer(t, "GC_Finalizer");
+        gc_restore_finalized(L, t);
+    }
+    L->gc_finalizable = nullptr;
+    while (L->gc_finalizable_ud) {
+        LUserdata *ud = static_cast<LUserdata *>(L->gc_finalizable_ud);
+        L->gc_finalizable_ud = static_cast<LHeader *>(ud->next);
+        bool finalize = (ud->flags & LFLAG_GC_MARKED) != 0;
+        if (finalize && L->gc_finalizer_marks)
+            --L->gc_finalizer_marks;
+        ud->flags &= ~(LFLAG_GC_MARKED | LFLAG_FINALIZABLE);
+        if (finalize)
+            L->invoke_gc_finalizer(ud, "GC_Finalizer");
+        gc_restore_finalized(L, ud);
     }
     L->gc_finalizable_ud = nullptr;
 }
@@ -243,6 +246,11 @@ void LState::gc_remember_cell(const LUpValue &cell) {
 void gc_barrier_header(LState *L, LHeader *owner, const LValue &newval) {
     if (!newval.is_gc_obj())
         return;
+    if (L->gc_phase == LState::GCPhase::Marking) {
+        if (gc_is_marked(owner->marked, L->gc_epoch))
+            gc_barrier_mark(L, newval);
+        return;
+    }
     LHeader *nv = static_cast<LHeader *>(newval.as_pointer());
     if (!nv || nv->age == AGE_OLD)
         return;
@@ -252,8 +260,13 @@ void gc_barrier_header(LState *L, LHeader *owner, const LValue &newval) {
 
 //------------------ gc_barrier_cell — upvalue cell write barrier
 void gc_barrier_cell(LState *L, const LUpValue &cell, const LValue &newval) {
-    (void)L;
     if (!newval.is_gc_obj())
+        return;
+    if (L->gc_phase == LState::GCPhase::Marking) {
+        gc_barrier_mark(L, newval);
+        return;
+    }
+    if (!cell.is_old())
         return;
     LHeader *nv = static_cast<LHeader *>(newval.as_pointer());
     if (!nv || nv->age == AGE_OLD)
@@ -271,7 +284,33 @@ static bool chain_contains(LHeader *head, const LHeader *h) {
     return false;
 }
 
+//------------------ gc_mark_interned_string — mark one pooled string for the current major cycle; static literals are never swept
+static CLX_INLINE_HOT void gc_mark_interned_string(LState *L, const char *s) {
+    if (!s)
+        return;
+    uint32_t mark;
+    clx_memcpy(&mark, s - 12, 4);
+    if (mark & CLX_STRING_MARK_STATIC)
+        return;
+    uint32_t epoch = static_cast<uint32_t>(L->gc_epoch);
+    if ((mark & 0x7Fu) == epoch)
+        return;
+    clx_memcpy(const_cast<char *>(s) - 12, &epoch, 4);
+}
+
+//------------------ gc_mark_string_value — mark an interned string LValue (inline short strings carry no header)
+static CLX_INLINE_HOT void gc_mark_string_value(LState *L, const LValue &v) {
+    uint64_t pay = v.val.payload.u64;
+    if ((pay >> 56) != 0 || pay == 0)
+        return;
+    gc_mark_interned_string(L, static_cast<const char *>(v.val.payload.ptr));
+}
+
 static CLX_INLINE_HOT LHeader *gc_mark_value(LState *L, const LValue &v, uint8_t markval) {
+    if (v.type == ValueType::String) {
+        gc_mark_string_value(L, v);
+        return nullptr;
+    }
     if (!v.is_gc_obj())
         return nullptr;
     LHeader *h = v.as_pointer();
@@ -299,6 +338,10 @@ static CLX_INLINE_HOT void gc_push_for_trace(LState::GCStack &wl, LHeader *h, LV
 
 //------------------ gc_mark_external_value — mark one value rooted outside the frame chains (a C API stack slot)
 void gc_mark_external_value(LState *L, const LValue &v, LState::GCStack &wl) {
+    if (v.type == ValueType::String) {
+        gc_mark_string_value(L, v);
+        return;
+    }
     if (!v.is_gc_obj())
         return;
     LHeader *h = v.as_pointer();
@@ -324,15 +367,22 @@ static bool gc_trace_table_young(LState *L, LTable *t, LState::GCStack &wl) {
     bool has_nonold = false;
     //------------------ weak entries are not traced through: the weak pass decides them from the strong graph
     uint8_t wm = weak_mode_of(L, t);
-    for (size_t i = 0; i < t->array_size; ++i) {
-        if (t->array_types[i] == Nil || (wm & 2))
+    const size_t asz = t->array_size;
+    for (size_t i = 0; i < asz; ++i) {
+        if (i + 8 < asz) {
+            ValueType nt = t->array_types[i + 8];
+            if (is_gc_obj_tag(nt))
+                __builtin_prefetch(reinterpret_cast<const void *>(t->array[i + 8].payload.u64), 0, 2);
+        }
+        ValueType ty = t->array_types[i];
+        if (ty == Nil || (wm & 2))
             continue;
-        LValue v(t->array[i], t->array_types[i]);
-        if (!v.is_gc_obj())
+        if (!is_gc_obj_tag(ty))
             continue;
-        LHeader *h = v.as_pointer();
-        if (!h || h->type != static_cast<uint8_t>(v.type))
+        LHeader *h = reinterpret_cast<LHeader *>(t->array[i].payload.u64);
+        if (!h || h->type != static_cast<uint8_t>(ty))
             continue;
+        LValue v(t->array[i], ty);
         if (h->age == AGE_OLD)
             continue;
         has_nonold = true;
@@ -343,9 +393,43 @@ static bool gc_trace_table_young(LState *L, LTable *t, LState::GCStack &wl) {
         h->marked = L->gc_epoch;
         gc_push_for_trace(wl, h, v);
     }
+    {
+        const LTableShape *dsh = t->shape;
+        const LTableProps *dpv = table_props_ro(t);
+        if (dsh && dpv) {
+            for (uint32_t si = 0; si < dsh->slot_count; ++si) {
+                if (dpv->types[si] == Nil)
+                    continue;
+                LValue v = prop_value(dpv, si);
+                if (!v.is_gc_obj())
+                    continue;
+                LHeader *h = v.as_pointer();
+                if (!h || h->type != static_cast<uint8_t>(v.type))
+                    continue;
+                if (h->age == AGE_OLD)
+                    continue;
+                has_nonold = true;
+                if (gc_is_marked(h->marked, L->gc_epoch))
+                    continue;
+                if (v.type == ValueType::UserData && !L->is_allocated_userdata(h))
+                    continue;
+                h->marked = L->gc_epoch;
+                gc_push_for_trace(wl, h, v);
+            }
+        }
+    }
     LTableExt *ex = t->ext;
-    if (!ex)
+    if (!ex) {
+        LTable *mt = tbl_metatable(t);
+        if (mt && mt->age != AGE_OLD) {
+            has_nonold = true;
+            if (!gc_is_marked(mt->marked, L->gc_epoch)) {
+                mt->marked = L->gc_epoch;
+                wl.push(mt);
+            }
+        }
         return has_nonold;
+    }
     auto trace_entry = [&](const HashEntry &e) {
         if (e.ktype == Nil)
             return;
@@ -386,11 +470,12 @@ static bool gc_trace_table_young(LState *L, LTable *t, LState::GCStack &wl) {
         for (size_t _i = 0; _i < ex->hash_size; ++_i)
             trace_entry(ex->entries[_i]);
     }
-    if (ex->metatable && ex->metatable->age != AGE_OLD && !gc_is_marked(ex->metatable->marked, L->gc_epoch)) {
+    LTable *mt = tbl_metatable(t);
+    if (mt && mt->age != AGE_OLD && !gc_is_marked(mt->marked, L->gc_epoch)) {
         has_nonold = true;
-        ex->metatable->marked = L->gc_epoch;
-        wl.push(ex->metatable);
-    } else if (ex->metatable && ex->metatable->age != AGE_OLD) {
+        mt->marked = L->gc_epoch;
+        wl.push(mt);
+    } else if (mt && mt->age != AGE_OLD) {
         has_nonold = true;
     }
     return has_nonold;
@@ -443,10 +528,7 @@ static bool gc_trace_function_young(LState *L, LCFunction *f, LState::GCStack &w
 
 //------------------ is_allocated_userdata: membership check on both GC chains, plus the userdata whose __gc is running
 bool LState::is_allocated_userdata(const LHeader *h) const {
-    for (const LUserdata *ud : finalizing_ud)
-        if (ud == h)
-            return true;
-    return chain_contains(allocated_objects, h) || chain_contains(old_objects, h);
+    return live_userdata.find(h) != live_userdata.end();
 }
 
 //------------------ gc_trace_remember_nonold_children — write-barrier catch-up for
@@ -483,14 +565,29 @@ static void gc_trace_remember_nonold_children(LTable *t) {
                 }
             }
         }
-        if (t->ext->metatable && t->ext->metatable->age != AGE_OLD)
-            L->gc_remember(t);
     }
+    LTable *mt = tbl_metatable(t);
+    if (mt && mt->age != AGE_OLD)
+        L->gc_remember(t);
+}
+
+//------------------ LState::gc_clear_stale_marks — clear every object mark before the epoch counter wraps
+void LState::gc_clear_stale_marks() {
+    for (LHeader *o = allocated_objects; o; o = o->next)
+        o->marked = 0;
+    for (LHeader *o = old_objects; o; o = o->next)
+        o->marked = 0;
+    for (FuncArena *ar = active_arenas; ar; ar = ar->next_active)
+        for (LTable *at = ar->tables; at; at = static_cast<LTable *>(at->next))
+            at->marked = 0;
+    if (main_thread)
+        main_thread->marked = 0;
 }
 
 //------------------ LState::gc_minor — young-generation collection (generational mode)
 
 void LState::gc_minor() {
+    ensure_gc_buffers();
     //------------------ re-entrancy guard: draining finalizables runs Lua, which may allocate and re-enter collection
     if (gc_minor_active)
         return;
@@ -525,8 +622,12 @@ void LState::gc_minor() {
     //------------------ roots: root-frame chain, state threads, permanent roots
     if (_G)
         push_if_needed(LValue(Table, _G));
+    if (current_func)
+        push_if_needed(LValue(Function, current_func));
     if (package_table)
         push_if_needed(LValue(Table, package_table));
+    if (io_file_metatable)
+        push_if_needed(LValue(Table, io_file_metatable));
     if (main_thread)
         push_if_needed(LValue(Thread, main_thread));
     if (running_thread && running_thread != main_thread)
@@ -614,30 +715,62 @@ void LState::gc_minor() {
     //------------------ trace: descend only into YOUNG children
 
     bool meta_protected = false;
-    while (!wl.empty() || !meta_protected) {
+    bool finalizer_checked = false;
+    std::vector<LHeader *> finalizing;
+    while (!wl.empty() || !meta_protected || !finalizer_checked) {
         if (wl.empty()) {
-            //------------------ protect metatables of dead finalizable tables: their __gc closure hangs off the dead object
-            meta_protected = true;
-            for (LTable *obj = metatabled_tables; obj; obj = obj->ext->meta_next) {
-                if (gc_is_marked(obj->marked, gc_epoch) || (obj->flags & LFLAG_VM_PROXY))
-                    continue;
-                LTable *mt = obj->ext ? obj->ext->metatable : nullptr;
-                if (!mt || gc_is_marked(mt->marked, gc_epoch) || mt->age == AGE_OLD)
-                    continue;
-                mt->marked = gc_epoch;
-                wl.push(mt);
+            if (!meta_protected) {
+                meta_protected = true;
+                for (LTable *obj = metatabled_tables; obj; obj = obj->ext->meta_next) {
+                    if (gc_is_marked(obj->marked, gc_epoch) || (obj->flags & LFLAG_VM_PROXY))
+                        continue;
+                    LTable *mt = tbl_metatable(obj);
+                    if (!mt || gc_is_marked(mt->marked, gc_epoch) || mt->age == AGE_OLD)
+                        continue;
+                    mt->marked = gc_epoch;
+                    wl.push(mt);
+                }
+                for (LUserdata *ud = metatabled_ud; ud; ud = ud->meta_next) {
+                    if (gc_is_marked(ud->marked, gc_epoch))
+                        continue;
+                    LTable *mt = ud->metatable;
+                    if (!mt || gc_is_marked(mt->marked, gc_epoch) || mt->age == AGE_OLD)
+                        continue;
+                    mt->marked = gc_epoch;
+                    wl.push(mt);
+                }
+                continue;
             }
-            //------------------ same for dead finalizable userdata (files): their metatable and __gc closure would be swept
-            for (LUserdata *ud = metatabled_ud; ud; ud = ud->meta_next) {
-                if (gc_is_marked(ud->marked, gc_epoch))
+            if (!finalizer_checked) {
+                finalizer_checked = true;
+                if (gc_finalizer_marks == 0)
                     continue;
-                LTable *mt = ud->metatable;
-                if (!mt || gc_is_marked(mt->marked, gc_epoch) || mt->age == AGE_OLD)
-                    continue;
-                mt->marked = gc_epoch;
-                wl.push(mt);
+                for (LTable *o = metatabled_tables; o; o = o->ext->meta_next) {
+                    if (o->age == AGE_OLD || (o->flags & (LFLAG_FINALIZABLE | LFLAG_GC_MARKED)) != LFLAG_GC_MARKED)
+                        continue;
+                    if (gc_is_marked(o->marked, gc_epoch))
+                        continue;
+                    if (o->age != AGE_SURVIVOR && (o->flags & (LFLAG_GC_PIN | LFLAG_REMEMBERED)))
+                        continue;
+                    o->flags |= LFLAG_FINALIZABLE;
+                    finalizing.push_back(o);
+                }
+                for (LUserdata *o = metatabled_ud; o; o = o->meta_next) {
+                    if (o->age == AGE_OLD || (o->flags & (LFLAG_FINALIZABLE | LFLAG_GC_MARKED)) != LFLAG_GC_MARKED)
+                        continue;
+                    if (gc_is_marked(o->marked, gc_epoch))
+                        continue;
+                    if (o->age != AGE_SURVIVOR && (o->flags & (LFLAG_GC_PIN | LFLAG_REMEMBERED)))
+                        continue;
+                    o->flags |= LFLAG_FINALIZABLE;
+                    finalizing.push_back(o);
+                }
+                for (LHeader *o : finalizing) {
+                    o->marked = gc_epoch;
+                    wl.push(o);
+                }
+                continue;
             }
-            continue;
         }
         LHeader *curr = wl.back();
         wl.pop_back();
@@ -762,7 +895,7 @@ void LState::gc_minor() {
                     dead = weak_dead_young(LValue(e.val, e.vtype));
                 if (!dead)
                     continue;
-                e.key.payload.u64 = HASH_TOMBSTONE;
+                e.key.payload.u64 = tombstone_payload(LValue(e.key, e.ktype));
                 e.ktype = Nil;
                 e.val = TValue();
                 e.vtype = Nil;
@@ -779,6 +912,10 @@ void LState::gc_minor() {
 
     //------------------ single walk over the allocation chain: age/promote, then free.
 
+    //------------------ promoted_tables: tables that survived this minor; they are scanned only when a young object stays young, because a promoted child cannot need a remembered owner
+    std::vector<LTable *> promoted_tables;
+    size_t young_kept = 0;
+
     auto age_and_promote = [&](LHeader *h) {
         uint8_t from = h->age;
         uint8_t to = (from == AGE_YOUNG) ? AGE_SURVIVOR : AGE_OLD;
@@ -789,7 +926,7 @@ void LState::gc_minor() {
 
         if (to == AGE_OLD && h->marked == gc_epoch && !(h->flags & LFLAG_VM_PROXY)) {
             if (h->type == static_cast<uint8_t>(Table)) {
-                gc_trace_remember_nonold_children(static_cast<LTable *>(h));
+                promoted_tables.push_back(static_cast<LTable *>(h));
             } else if (h->type == static_cast<uint8_t>(UserData)) {
                 LUserdata *ud = static_cast<LUserdata *>(h);
                 bool young_child = ud->metatable && ud->metatable->age != AGE_OLD;
@@ -828,12 +965,11 @@ void LState::gc_minor() {
                 if (fn->env && fn->env->age != AGE_OLD)
                     gc_remember(fn);
                 for (const LUpValue &c : fn->gc_cells) {
+                    c.mark_old();
                     if (c && c->is_gc_obj()) {
                         LHeader *ch = static_cast<LHeader *>(c->as_pointer());
-                        if (ch && ch->type == static_cast<uint8_t>(c->type) && ch->age != AGE_OLD) {
-                            gc_remember(fn);
-                            break;
-                        }
+                        if (ch && ch->type == static_cast<uint8_t>(c->type) && ch->age != AGE_OLD)
+                            gc_remember_cell(c);
                     }
                 }
             }
@@ -846,9 +982,22 @@ void LState::gc_minor() {
     LHeader **link = &allocated_objects;
     while (*link) {
         LHeader *o = *link;
+        //------------------ read the chain link once up front: disposal overwrites it on the free-list push; prefetch the next object so its header load overlaps this object's sweep work
+        LHeader *next_obj = o->next;
+        if (next_obj) {
+            __builtin_prefetch(reinterpret_cast<const char *>(next_obj), 0, 3);
+            __builtin_prefetch(reinterpret_cast<const char *>(next_obj) + 64, 0, 3);
+        }
+        if (o->flags & LFLAG_FINALIZABLE) {
+            *link = next_obj;
+            gc_queue_finalizable(this, o);
+            if (object_count)
+                --object_count;
+            continue;
+        }
         if (o->age == AGE_OLD) {
             //------------------ should not happen (promotions move to old_objects); kept as a safety net
-            *link = o->next;
+            *link = next_obj;
             o->next = old_objects;
             old_objects = o;
             continue;
@@ -857,26 +1006,30 @@ void LState::gc_minor() {
             age_and_promote(o);
             if (o->age == AGE_OLD) {
                 //------------------ segregate: minors never walk old_objects, killing the per-minor re-walk of the long-lived set
-                *link = o->next;
+                *link = next_obj;
                 o->next = old_objects;
                 old_objects = o;
             } else {
                 link = &o->next;
             }
         } else if (o->age == AGE_SURVIVOR) {
-            LHeader *next_obj = o->next;
             gc_dispose_swept(this, o);
             *link = next_obj;
             object_count--;
         } else if (!(o->flags & (LFLAG_GC_PIN | LFLAG_REMEMBERED))) {
             //------------------ dead young: unmarked after gc_recent was cleared, so garbage; pinned objects are spared
-            LHeader *next_obj = o->next;
             gc_dispose_swept(this, o);
             *link = next_obj;
             object_count--;
         } else {
+            if (o->age != AGE_OLD)
+                ++young_kept;
             link = &o->next;
         }
+    }
+    if (young_kept) {
+        for (LTable *t : promoted_tables)
+            gc_trace_remember_nonold_children(t);
     }
     gc_stats_minor_freed += (before_sweep > allocated_bytes) ? (before_sweep - allocated_bytes) : 0;
 
@@ -948,6 +1101,7 @@ void LState::gc_minor() {
 
 //------------------ LState::gc_step: incremental step, 'size' scales the work done, zero meaning 'finish a cycle'
 bool LState::gc_step(int64_t size) {
+    ensure_gc_buffers();
     if (size == 0) {
         if (gc_phase == GCPhase::Sweeping)
             while (!gc_step(-1))
@@ -956,26 +1110,37 @@ bool LState::gc_step(int64_t size) {
         return true;
     }
 
-    if (gc_phase != GCPhase::Sweeping) {
-        if (gc_draining || gc_minor_active)
-            return true;
-        gc_collect_mark();
-        if (gc_phase != GCPhase::Sweeping)
-            return true;
-    }
-
     size_t budget = GC_STEP_BUDGET;
     if (size > 0) {
         size_t scaled = static_cast<size_t>((size * static_cast<int64_t>(gc_stepmul)) / 8);
         budget = scaled ? scaled : 1;
+    }
+
+    if (gc_phase != GCPhase::Sweeping) {
+        if (gc_draining || gc_minor_active)
+            return true;
+        size_t mark_budget = budget;
+        if (size < 0) {
+            //------------------ pace the mark by allocation: about one traced object per 24 bytes allocated keeps the mark well inside one major threshold, so its garbage never outgrows the old bound
+            size_t delta = allocated_bytes > gc_mark_bytes ? allocated_bytes - gc_mark_bytes : 0;
+            gc_mark_bytes = allocated_bytes;
+            mark_budget = 1 + delta / 24;
+            if (mark_budget > 4096)
+                mark_budget = 4096;
+        }
+        if (!gc_mark_run(mark_budget))
+            return false;
+        if (gc_phase != GCPhase::Sweeping)
+            return true;
     }
     LHeader *curr = gc_sweep_cursor;
     LHeader *prev = gc_prev;
 
     while (curr && budget--) {
         LHeader *next_obj = curr->next;
+        bool pending_final = (curr->flags & LFLAG_FINALIZABLE) != 0;
 
-        if (!gc_is_marked(curr->marked, gc_epoch) && !(curr->flags & (LFLAG_REMEMBERED | LFLAG_GC_PIN))) {
+        if (pending_final || (!gc_is_marked(curr->marked, gc_epoch) && !(curr->flags & (LFLAG_REMEMBERED | LFLAG_GC_PIN)))) {
             if (prev) {
                 prev->next = next_obj;
             } else {
@@ -991,7 +1156,10 @@ bool LState::gc_step(int64_t size) {
                     allocated_objects = next_obj;
                 }
             }
-            gc_dispose_swept(this, curr);
+            if (pending_final)
+                gc_queue_finalizable(this, curr);
+            else
+                gc_dispose_swept(this, curr);
             curr = next_obj;
         } else {
             if (gc_mode == GCMode::Generational && curr->age != AGE_OLD && !(curr->flags & LFLAG_REMEMBERED)
@@ -999,7 +1167,7 @@ bool LState::gc_step(int64_t size) {
                 bool promoting_to_old = curr->age == AGE_SURVIVOR;
                 gc_update_old_bytes(curr, curr->age, AGE_OLD);
                 curr->age = AGE_OLD;
-                if (promoting_to_old && curr->marked == gc_epoch) {
+                if ((promoting_to_old || curr->type == static_cast<uint8_t>(Function)) && curr->marked == gc_epoch) {
                     if (curr->type == static_cast<uint8_t>(Table))
                         gc_trace_remember_nonold_children(static_cast<LTable *>(curr));
                     else if (curr->type == static_cast<uint8_t>(Function)) {
@@ -1007,12 +1175,11 @@ bool LState::gc_step(int64_t size) {
                         if (fn->env && fn->env->age != AGE_OLD)
                             gc_remember(fn);
                         for (const LUpValue &c : fn->gc_cells) {
+                            c.mark_old();
                             if (c && c->is_gc_obj()) {
                                 LHeader *ch = static_cast<LHeader *>(c->as_pointer());
-                                if (ch && ch->type == static_cast<uint8_t>(c->type) && ch->age != AGE_OLD) {
-                                    gc_remember(fn);
-                                    break;
-                                }
+                                if (ch && ch->type == static_cast<uint8_t>(c->type) && ch->age != AGE_OLD)
+                                    gc_remember_cell(c);
                             }
                         }
                     }
@@ -1060,14 +1227,17 @@ bool LState::gc_step(int64_t size) {
             return true;
         gc_draining = true;
         gc_drain_finalizables(this);
+        gc_sweep_strings();
         gc_prev = nullptr;
         gc_phase = GCPhase::Idle;
-        overflow_heap_used = 0;
 
         if (gc_mode == GCMode::Generational) {
 
             gc_bytes_at_minor = allocated_bytes;
         }
+        if (gc_major_bytes_before > allocated_bytes)
+            gc_stats_major_freed += gc_major_bytes_before - allocated_bytes;
+        gc_major_bytes_before = allocated_bytes;
 
         size_t live = allocated_bytes;
         //------------------ Pacing: one collection is a synchronous mark+sweep of O(heap), so
@@ -1083,26 +1253,26 @@ bool LState::gc_step(int64_t size) {
 //------------------ LState::collect_garbage — full mark-sweep collection (entry point)
 
 void LState::collect_garbage() {
+    ensure_gc_buffers();
     //------------------ re-entrancy guard: a __gc that calls collectgarbage() must not start a full collection mid-drain
     if (gc_minor_active)
         return;
-    ++gc_stats_collects;
+    gc_no_string_grace = true;
     if (gc_mode == GCMode::Generational && !gc_draining && gc_phase == GCPhase::Idle)
         gc_minor();
-    size_t before = allocated_bytes;
     collect_garbage_full();
-    gc_stats_major_freed += (before > allocated_bytes) ? (before - allocated_bytes) : 0;
+    gc_no_string_grace = false;
     if (gc_mode == GCMode::Generational)
         gc_major_pending = false;
 }
 
 static uint8_t weak_mode_of(LState *L, LTable *t) {
-    LTableExt *ex = t->ext;
-    if (!ex || !ex->metatable)
+    LTable *mt = tbl_metatable(t);
+    if (!mt)
         return 0;
-    LTable *mt = ex->metatable;
+    LTableExt *ex = t->ext;
     uint32_t stamp = mt->ext ? mt->ext->hash_version : 0;
-    if (ex->weak_meta == mt && ex->weak_stamp == stamp)
+    if (ex && ex->weak_meta == mt && ex->weak_stamp == stamp)
         return ex->weak_mode;
     uint8_t mode = 0;
     LValue mv = mt->gettable(L->str_mode);
@@ -1116,9 +1286,11 @@ static uint8_t weak_mode_of(LState *L, LTable *t) {
                 mode |= 2;
         }
     }
-    ex->weak_mode = mode;
-    ex->weak_meta = mt;
-    ex->weak_stamp = stamp;
+    if (ex) {
+        ex->weak_mode = mode;
+        ex->weak_meta = mt;
+        ex->weak_stamp = stamp;
+    }
     return mode;
 }
 
@@ -1136,28 +1308,104 @@ static bool weak_dead(const LValue &v, uint8_t epoch) {
     return h && h->type == static_cast<uint8_t>(v.type) && !gc_is_marked(h->marked, epoch);
 }
 
-//------------------ LState::gc_collect_mark — marks from every root and arms the incremental sweep
-void LState::gc_collect_mark() {
-    if (gc_draining)
+//------------------ LState::gc_sweep_strings — rebuild the pool after a major mark: keep static literals and epoch-marked strings
+void LState::gc_sweep_strings() {
+    StringPool &pool = string_pool;
+    if (pool.image_only)
         return;
-    //------------------ reunite generations before a full mark: gc_step sweeps a single chain (O(old), cold path)
-    while (old_objects) {
-        LHeader *o = old_objects;
-        old_objects = o->next;
-        o->next = allocated_objects;
-        allocated_objects = o;
+    size_t old_cap = pool.capacity;
+    size_t kept = 0;
+    size_t live = 0;
+    size_t reclaimed = 0;
+    uint32_t epoch = static_cast<uint32_t>(gc_epoch) & 0x7Fu;
+    for (size_t i = 0; i < old_cap; ++i) {
+        const char *b = pool.slots[i].baked;
+        if (!b)
+            continue;
+        uint32_t mark = clx_string_mark(b);
+        if (mark & CLX_STRING_MARK_STATIC) {
+            kept++;
+            continue;
+        }
+        if (mark == 0) {
+            if (gc_no_string_grace)
+                continue;
+            clx_string_set_mark(b, epoch);
+        } else if ((mark & 0x7Fu) != epoch) {
+            continue;
+        }
+        kept++;
+        if (clx_string_flags(b) & CLX_STRING_FLAG_CHARGED)
+            live += static_cast<size_t>(clx_string_header_word(b, 8)) + 32;
     }
+    if (kept == pool.count && live == pool.live_bytes) {
+        pool.live_bytes = live;
+        //------------------ string reclamation is opportunistic: do not force a major collection for live strings below 32MB
+        size_t threshold = live * 4;
+        if (threshold < live + 1024 * 1024)
+            threshold = live + 1024 * 1024;
+        if (threshold < 32 * 1024 * 1024)
+            threshold = 32 * 1024 * 1024;
+        if (threshold <= live)
+            threshold = live + 8 * 1024 * 1024;
+        gc_string_threshold = threshold;
+        return;
+    }
+    size_t new_cap = 64;
+    while (new_cap < kept * 2 + 1)
+        new_cap <<= 1;
+    StringPool::Slot *new_slots = new StringPool::Slot[new_cap]();
+    size_t new_mask = new_cap - 1;
+    for (size_t i = 0; i < old_cap; ++i) {
+        char *b = pool.slots[i].baked;
+        if (!b)
+            continue;
+        uint32_t mark = clx_string_mark(b);
+        bool keep = (mark & CLX_STRING_MARK_STATIC) || (mark & 0x7Fu) == epoch;
+        if (mark == 0 && !gc_no_string_grace)
+            keep = true;
+        if (!keep) {
+            uint32_t len = clx_string_header_word(b, 8);
+            if (clx_string_flags(b) & CLX_STRING_FLAG_CHARGED)
+                reclaimed += static_cast<size_t>(len) + 32;
+            size_t total = (16 + static_cast<size_t>(len) + 1 + 15) & ~size_t(15);
+            pool.arena.deallocate(b - 16, total);
+            continue;
+        }
+        uint32_t hash_low = clx_string_header_word(b, 0);
+        size_t idx = static_cast<size_t>(hash_low) & new_mask;
+        while (new_slots[idx].baked)
+            idx = (idx + 1) & new_mask;
+        new_slots[idx].baked = b;
+    }
+    if (pool.owns_slots)
+        delete[] pool.slots;
+    pool.slots = new_slots;
+    pool.capacity = new_cap;
+    pool.count = kept;
+    pool.owns_slots = true;
+    pool.image_only = false;
+    pool.live_bytes = live;
+    pool.clear_short_cache();
+    if (reclaimed > allocated_bytes)
+        allocated_bytes = 0;
+    else
+        allocated_bytes -= reclaimed;
+    size_t threshold = live * 4;
+    if (threshold < live + 1024 * 1024)
+        threshold = live + 1024 * 1024;
+    if (threshold < 32 * 1024 * 1024)
+        threshold = 32 * 1024 * 1024;
+    if (threshold <= live)
+        threshold = live + 8 * 1024 * 1024;
+    gc_string_threshold = threshold;
+}
+
+//------------------ LState::gc_mark_run — advances a mark from every root and arms the incremental sweep
+bool LState::gc_mark_run(size_t budget) {
+    if (gc_draining)
+        return true;
     auto &wl = gc_worklist;
-    wl.clear();
-    //------------------ open a new epoch instead of clearing the heap: a mark left by an interrupted
-    //------------------ sweep or by the previous cycle no longer matches, so a stale mark on _G cannot
-    //------------------ hide the global table's reachable values from this mark.
-    gc_advance_epoch();
-    for (FuncArena *ar = active_arenas; ar; ar = ar->next_active)
-        for (LTable *at = ar->tables; at; at = static_cast<LTable *>(at->next))
-            at->marked = 0;
-    if (main_thread)
-        main_thread->marked = 0;
 
     auto mark_gc = [&](LValue v, uint8_t mark) -> LHeader * { return gc_mark_value(this, v, mark); };
     auto push_if_needed = [&](LValue v) {
@@ -1169,10 +1417,15 @@ void LState::gc_collect_mark() {
             wl.push(h);
     };
 
+    auto scan_roots = [&]() {
     if (_G)
         push_if_needed(LValue(Table, _G));
+    if (current_func)
+        push_if_needed(LValue(Function, current_func));
     if (package_table)
         push_if_needed(LValue(Table, package_table));
+    if (io_file_metatable)
+        push_if_needed(LValue(Table, io_file_metatable));
     if (main_thread)
         push_if_needed(LValue(Thread, main_thread));
     if (running_thread && running_thread != main_thread)
@@ -1193,6 +1446,22 @@ void LState::gc_collect_mark() {
             push_if_needed(LValue(Table, mt));
     if (registry)
         push_if_needed(LValue(Table, registry));
+    {
+        LValue *string_fields[] = { &str_index, &str_newindex, &str_gc, &str_mode, &str_call, &str_close,
+            &str_pairs, &str_tostring, &str_len, &str_eq, &str_lt, &str_le, &str_concat, &str_add, &str_sub,
+            &str_mul, &str_div, &str_mod, &str_idiv, &str_pow, &str_unm, &str_band, &str_bor, &str_bxor,
+            &str_shl, &str_shr, &str_bnot, &str_metatable, &str_name, &str_ipairs, &str_next, &str_ipairs_iter };
+        for (LValue *sf : string_fields)
+            push_if_needed(*sf);
+        for (LValue &tn : type_names)
+            push_if_needed(tn);
+        push_if_needed(str_true);
+        push_if_needed(str_false);
+        if (has_close_err)
+            push_if_needed(close_err);
+        if (clx_unwinding_error && clx_current_L == this)
+            push_if_needed(*clx_unwinding_error);
+    }
 
     if (!gc_recent.empty()) {
         for (size_t _ri = 0; _ri < gc_recent.top; ++_ri) {
@@ -1210,11 +1479,45 @@ void LState::gc_collect_mark() {
 
     if (clx_mark_vm_proxies_ptr)
         clx_mark_vm_proxies_ptr(this, wl);
+    };
 
-    std::vector<LTable *> weak_tables;
+    if (gc_phase == GCPhase::Idle) {
+        while (old_objects) {
+            LHeader *o = old_objects;
+            old_objects = o->next;
+            o->next = allocated_objects;
+            allocated_objects = o;
+        }
+        wl.clear();
+        gc_advance_epoch();
+        for (FuncArena *ar = active_arenas; ar; ar = ar->next_active)
+            for (LTable *at = ar->tables; at; at = static_cast<LTable *>(at->next))
+                at->marked = 0;
+        if (main_thread)
+            main_thread->marked = 0;
+        gc_weak_tables.clear();
+        gc_mark_remarked = false;
+        gc_major_bytes_before = allocated_bytes;
+        ++gc_stats_collects;
+        gc_phase = GCPhase::Marking;
+        gc_mark_bytes = allocated_bytes;
+        scan_roots();
+    } else if (gc_phase != GCPhase::Marking) {
+        return true;
+    }
+
+    //------------------ left: objects this step may trace; the worklist itself lives on across steps
+    size_t left = budget;
+    bool mark_stopped = false;
 
     auto propagate = [&]() {
     while (!wl.empty()) {
+        if (left == 0) {
+            mark_stopped = true;
+            return;
+        }
+        if (left != SIZE_MAX)
+            --left;
         LHeader *curr = wl.back();
         wl.pop_back();
 
@@ -1225,8 +1528,9 @@ void LState::gc_collect_mark() {
         if (curr->type == static_cast<uint8_t>(Table)) {
             LTable *t = static_cast<LTable *>(curr);
             uint8_t wm = weak_mode_of(this, t);
-            if (wm)
-                weak_tables.push_back(t);
+            if (wm) {
+                gc_weak_tables.push_back(t);
+            }
             //------------------ weak values are not traced from the array part: integer keys are always alive
             if (!(wm & 2)) {
                 const uint8_t *types_raw = reinterpret_cast<const uint8_t *>(t->array_types);
@@ -1280,6 +1584,21 @@ void LState::gc_collect_mark() {
 #endif
                 for (; i < t->array_size; ++i)
                     push_if_needed(LValue(t->array[i], t->array_types[i]));
+            } else {
+                for (size_t _i = 0; _i < t->array_size; ++_i)
+                    if (t->array_types[_i] == ValueType::String)
+                        push_if_needed(LValue(t->array[_i], t->array_types[_i]));
+            }
+            {
+                const LTableShape *dsh = t->shape;
+                const LTableProps *dpv = table_props_ro(t);
+                if (dsh && dpv) {
+                    for (uint32_t si = 0; si < dsh->slot_count; ++si) {
+                        if (dpv->types[si] == Nil)
+                            continue;
+                        push_if_needed(prop_value(dpv, si));
+                    }
+                }
             }
             LTableExt *ex = t->ext;
             bool weak_k = (wm & 1) != 0;
@@ -1295,10 +1614,10 @@ void LState::gc_collect_mark() {
                             if (idx >= ex->hash_size)
                                 break;
                             ++seen;
-                            if (!weak_k)
+                            if ((!weak_k || ex->entries[idx].ktype == ValueType::String)
+                                && !(ex->entries[idx].vtype == ValueType::Nil && ex->entries[idx].ktype == ValueType::String))
                                 push_if_needed(LValue(ex->entries[idx].key, ex->entries[idx].ktype));
-                            //------------------ weak-keyed values wait for the ephemeron pass below
-                            if (!weak_k && !weak_v)
+                            if ((!weak_k && !weak_v) || (weak_v && ex->entries[idx].vtype == ValueType::String))
                                 push_if_needed(LValue(ex->entries[idx].val, ex->entries[idx].vtype));
                             bits &= bits - 1;
                         }
@@ -1308,16 +1627,19 @@ void LState::gc_collect_mark() {
                     for (size_t _i = 0; _i < ex->hash_size; ++_i) {
                         if (ex->entries[_i].ktype == Nil)
                             continue;
-                        if (!weak_k)
+                        if (ex->entries[_i].vtype == ValueType::Nil && ex->entries[_i].ktype == ValueType::String)
+                            continue;
+                        if (!weak_k || ex->entries[_i].ktype == ValueType::String)
                             push_if_needed(LValue(ex->entries[_i].key, ex->entries[_i].ktype));
-                        if (!weak_k && !weak_v)
+                        if ((!weak_k && !weak_v) || (weak_v && ex->entries[_i].vtype == ValueType::String))
                             push_if_needed(LValue(ex->entries[_i].val, ex->entries[_i].vtype));
                     }
                 }
-                if (ex->metatable && !gc_is_marked(ex->metatable->marked, gc_epoch)) {
-                    ex->metatable->marked = gc_epoch;
-                    wl.push(ex->metatable);
-                }
+            }
+            LTable *mt = tbl_metatable(t);
+            if (mt && !gc_is_marked(mt->marked, gc_epoch)) {
+                mt->marked = gc_epoch;
+                wl.push(mt);
             }
         } else if (curr->type == static_cast<uint8_t>(Thread)) {
             LThread *th = static_cast<LThread *>(curr);
@@ -1342,26 +1664,30 @@ void LState::gc_collect_mark() {
                 ud->metatable->marked = gc_epoch;
                 wl.push(ud->metatable);
             }
-            if (ud->uservalue.is_gc_obj()) {
-                LHeader *vh = ud->uservalue.as_pointer();
-                if (vh && !gc_is_marked(vh->marked, gc_epoch)) {
-                    vh->marked = gc_epoch;
-                    wl.push(vh);
-                }
-            }
+            push_if_needed(ud->uservalue);
         }
     }
     };
 
     propagate();
+    if (mark_stopped)
+        return false;
+
+    left = SIZE_MAX;
+    if (!gc_mark_remarked) {
+        gc_mark_remarked = true;
+        scan_roots();
+        propagate();
+    }
 
     //------------------ weak-keyed tables are ephemerons: values are marked in rounds until nothing new appears
-    if (!weak_tables.empty()) {
+    auto process_weak = [&]() {
+    if (!gc_weak_tables.empty()) {
         for (;;) {
-            size_t before_size = weak_tables.size();
+            size_t before_size = gc_weak_tables.size();
             bool progress = false;
-            for (size_t ti = 0; ti < weak_tables.size(); ++ti) {
-                LTable *t = weak_tables[ti];
+            for (size_t ti = 0; ti < gc_weak_tables.size(); ++ti) {
+                LTable *t = gc_weak_tables[ti];
                 LTableExt *ex = t->ext;
                 if (!ex || ex->weak_mode != 1)
                     continue;
@@ -1372,7 +1698,11 @@ void LState::gc_collect_mark() {
                 for (size_t _i = 0; _i < ex->hash_size; ++_i) {
                     if (ex->entries[_i].ktype == Nil)
                         continue;
+                    if (ex->entries[_i].vtype == ValueType::Nil && ex->entries[_i].ktype == ValueType::String)
+                        continue;
                     LValue k(ex->entries[_i].key, ex->entries[_i].ktype);
+                    if (k.type == ValueType::String)
+                        push_if_needed(k);
                     if (weak_dead(k, gc_epoch))
                         continue;
                     push_if_needed(LValue(ex->entries[_i].val, ex->entries[_i].vtype));
@@ -1381,11 +1711,11 @@ void LState::gc_collect_mark() {
                     progress = true;
             }
             propagate();
-            if (!progress && weak_tables.size() == before_size)
+            if (!progress && gc_weak_tables.size() == before_size)
                 break;
         }
-        for (size_t ti = 0; ti < weak_tables.size(); ++ti) {
-            LTable *t = weak_tables[ti];
+        for (size_t ti = 0; ti < gc_weak_tables.size(); ++ti) {
+            LTable *t = gc_weak_tables[ti];
             LTableExt *ex = t->ext;
             if (!ex || !ex->weak_mode)
                 continue;
@@ -1417,7 +1747,7 @@ void LState::gc_collect_mark() {
                     dead = weak_dead(LValue(e.val, e.vtype), gc_epoch);
                 if (!dead)
                     continue;
-                e.key.payload.u64 = HASH_TOMBSTONE;
+                e.key.payload.u64 = tombstone_payload(LValue(e.key, e.ktype));
                 e.ktype = Nil;
                 e.val = TValue();
                 e.vtype = Nil;
@@ -1431,11 +1761,40 @@ void LState::gc_collect_mark() {
                 ex->hash_version++;
         }
     }
+    };
+    process_weak();
+
+    //------------------ unreachable finalizable objects stay live through this cycle: mark their graph before sweep
+    std::vector<LHeader *> finalizing;
+    if (gc_finalizer_marks != 0) {
+        for (LHeader *o = allocated_objects; o; o = o->next) {
+            if (gc_is_marked(o->marked, gc_epoch))
+                continue;
+            if (o->flags & (LFLAG_FINALIZABLE | LFLAG_VM_PROXY | LFLAG_GC_PIN))
+                continue;
+            if (!(o->flags & LFLAG_GC_MARKED))
+                continue;
+            if (o->type != static_cast<uint8_t>(Table) && o->type != static_cast<uint8_t>(UserData))
+                continue;
+            o->flags |= LFLAG_FINALIZABLE;
+            finalizing.push_back(o);
+        }
+    }
+    if (!finalizing.empty()) {
+        for (LHeader *o : finalizing) {
+            if (!gc_is_marked(o->marked, gc_epoch)) {
+                o->marked = gc_epoch;
+                wl.push(o);
+            }
+        }
+        propagate();
+        process_weak();
+    }
 
     std::vector<LHeader *> protect_wl;
     for (LTable *obj = metatabled_tables; obj; obj = obj->ext->meta_next) {
         if (!gc_is_marked(obj->marked, gc_epoch) && !(obj->flags & LFLAG_VM_PROXY)) {
-            LTable *mt = obj->ext ? obj->ext->metatable : nullptr;
+            LTable *mt = tbl_metatable(obj);
             if (mt && !gc_is_marked(mt->marked, gc_epoch)) {
                 mt->marked = gc_protect_mark();
                 protect_wl.push_back(mt);
@@ -1521,6 +1880,19 @@ void LState::gc_collect_mark() {
                         protect_wl.push_back(h);
                 }
             }
+            {
+                const LTableShape *dsh = tt->shape;
+                const LTableProps *dpv = table_props_ro(tt);
+                if (dsh && dpv) {
+                    for (uint32_t si = 0; si < dsh->slot_count; ++si) {
+                        if (dpv->types[si] == Nil)
+                            continue;
+                        LValue v = prop_value(dpv, si);
+                        if (LHeader *h = mark_gc(v, gc_protect_mark()))
+                            protect_wl.push_back(h);
+                    }
+                }
+            }
             LTableExt *tt_ex = tt->ext;
             if (tt_ex) {
                 if (tt_ex->hash_bitmap) {
@@ -1591,6 +1963,16 @@ void LState::gc_collect_mark() {
     gc_finalizable = nullptr;
     gc_finalizable_ud = nullptr;
     object_count = 0;
+    return true;
+}
+
+//------------------ LState::gc_collect_mark — finish a mark synchronously and arm the sweep
+void LState::gc_collect_mark() {
+    ensure_gc_buffers();
+    if (gc_draining || gc_phase == GCPhase::Sweeping)
+        return;
+    while (!gc_mark_run(SIZE_MAX))
+        ;
 }
 
 //------------------ LState::collect_garbage_full — mark, then drain the sweep to completion

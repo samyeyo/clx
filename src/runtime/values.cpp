@@ -12,13 +12,76 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace clx {
+
+//------------------ small-box pool: per-thread size-class freelists for upvalue cells and closure boxes
+namespace {
+struct BoxPool {
+    struct Chunk {
+        void *next;
+    };
+    void *free_list[17] = {};
+};
+thread_local BoxPool g_box_pool;
+
+static void *box_alloc_chunk(size_t size) {
+    //------------------ one chunk carries 64 blocks; the rest of the chain goes on the class free list
+    constexpr size_t kBlocks = 64;
+    void *raw = std::malloc(16 + size * kBlocks);
+    if (!raw)
+        throw std::bad_alloc();
+    char *blocks = static_cast<char *>(raw) + 16;
+    for (size_t i = 1; i + 1 < kBlocks; ++i) {
+        *reinterpret_cast<void **>(blocks + i * size) = blocks + (i + 1) * size;
+    }
+    *reinterpret_cast<void **>(blocks + (kBlocks - 1) * size) = nullptr;
+    g_box_pool.free_list[size >> 4] = blocks + size;
+    return blocks;
+}
+}
+
+void *box_alloc_small(size_t size) {
+    if (size == 0)
+        size = 1;
+    if (size > 256)
+        return std::malloc(size);
+    const size_t cls = (size + 15) >> 4;
+    void *p = g_box_pool.free_list[cls];
+    if (p) {
+        g_box_pool.free_list[cls] = *static_cast<void **>(p);
+        return p;
+    }
+    return box_alloc_chunk(cls << 4);
+}
+
+void box_free_small(void *p, size_t size) {
+    if (!p)
+        return;
+    if (size > 256) {
+        std::free(p);
+        return;
+    }
+    const size_t cls = (size + 15) >> 4;
+    *static_cast<void **>(p) = g_box_pool.free_list[cls];
+    g_box_pool.free_list[cls] = p;
+}
+
+LUpCell *upcell_alloc(const LValue &val) {
+    LUpCell *c = static_cast<LUpCell *>(box_alloc_small(sizeof(LUpCell)));
+    c->val = val;
+    c->refs = 1;
+    c->old = false;
+    return c;
+}
+
+void upcell_release(LUpCell *cell) {
+    box_free_small(cell, sizeof(LUpCell));
+}
 
 //------------------ intern_error_message — interns an error message raised without an LState
 const char *intern_error_message(const char *msg, size_t len) {
@@ -238,9 +301,20 @@ LValue LValue::slow_le(const LValue &other) const {
 //------------------ LCFunction::LCFunction — C function wrapper constructor
 LCFunction::LCFunction(CFunctionType f)
     : func(std::move(f)) {
+    box = func.box.get();
+    invoke = func.invoke;
     type = static_cast<uint8_t>(Function);
     marked = 0;
     next = nullptr;
+}
+
+//------------------ LCFunction::~LCFunction — release native closure state that survived until state close
+LCFunction::~LCFunction() {
+    if (box_free && box) {
+        box_free(box);
+        box_free = nullptr;
+        box = nullptr;
+    }
 }
 
 //------------------ metatable_of — the metatable of a value for every type, like luaT_gettmbyobj

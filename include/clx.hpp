@@ -35,8 +35,7 @@
 //      * String::view()/c_str() point into the String object (short strings are stored inline in the
 //        handle): keep the String alive, and do not move it while using the view.
 
-#ifndef CLX_HPP
-#define CLX_HPP
+#pragma once
 
 #include "clx.h"
 
@@ -796,12 +795,12 @@ protected:
     }
 
     CLX_INLINE_HOT void root() const {
-        if (L_ && v_.is_gc_obj())
+        if (L_ && (v_.is_gc_obj() || v_.type == ValueType::String))
             L_->root_value(v_);
     }
 
     CLX_INLINE_HOT void unroot() const noexcept {
-        if (L_ && v_.is_gc_obj())
+        if (L_ && (v_.is_gc_obj() || v_.type == ValueType::String))
             L_->unroot_value(v_);
     }
 
@@ -2334,6 +2333,4 @@ template<> struct std::formatter<clx::lua::Number, char> : std::formatter<std::s
         return std::formatter<std::string, char>::format(n.to_string(), ctx);
     }
 };
-#endif
-
 #endif

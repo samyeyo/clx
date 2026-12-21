@@ -16,11 +16,13 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <new>
 
 namespace clx {
 
 //------------------ get_string — extract string arg with bounds/type checking (stock luaL_checkstring errors)
-static const char *get_string(LState *L, const LValue *args, size_t count, size_t &len, int idx, const char *fname) {
+static const char *get_string(LState *L, const LValue *args, size_t count, size_t &len, int idx, const char *fname,
+    LValue *hold = nullptr) {
     if (idx < 1 || idx > (int)count)
         throw_runtime_error(bad_arg_msg(L, idx, fname, "string expected, got no value"));
     const LValue &v = args[idx - 1];
@@ -32,6 +34,8 @@ static const char *get_string(LState *L, const LValue *args, size_t count, size_
         char buf[32];
         int n = std::snprintf(buf, sizeof(buf), "%lld", (long long)v.as_integer());
         const char *s = L->intern_string(buf, (size_t)n);
+        if (hold)
+            *hold = LValue(s);
         len = (size_t)n;
         return s;
     }
@@ -39,6 +43,8 @@ static const char *get_string(LState *L, const LValue *args, size_t count, size_
         char buf[64];
         int n = clx_format_double(buf, sizeof(buf), v.as_number());
         const char *s = L->intern_string(buf, (size_t)n);
+        if (hold)
+            *hold = LValue(s);
         len = (size_t)n;
         return s;
     }
@@ -95,9 +101,20 @@ MultiValue str_len(LState *L, const LValue *args, size_t count) {
 //------------------ str_sub — string.sub: extract substring by range
 MultiValue str_sub(LState *L, const LValue *args, size_t count) {
     size_t l;
-    const char *s = get_string(L, args, count, l, 1, "string.sub");
-    int64_t start_i = (count >= 2 && args[1].type != Nil) ? get_integer(L, args, count, 2, "string.sub") : 1;
-    int64_t end_i = (count >= 3 && args[2].type != Nil) ? get_integer(L, args, count, 3, "string.sub") : (int64_t)l;
+    const char *s;
+    int64_t start_i;
+    int64_t end_i;
+    if (count == 3 && args[0].type == ValueType::String && args[1].type == ValueType::Int64
+        && args[2].type == ValueType::Int64) {
+        l = args[0].string_len();
+        s = args[0].as_string();
+        start_i = args[1].val.payload.i64;
+        end_i = args[2].val.payload.i64;
+    } else {
+        s = get_string(L, args, count, l, 1, "string.sub");
+        start_i = (count >= 2 && args[1].type != Nil) ? get_integer(L, args, count, 2, "string.sub") : 1;
+        end_i = (count >= 3 && args[2].type != Nil) ? get_integer(L, args, count, 3, "string.sub") : (int64_t)l;
+    }
 
     size_t start, end;
     if (start_i >= 1 && end_i >= start_i && (size_t)end_i <= l) {
@@ -111,7 +128,6 @@ MultiValue str_sub(LState *L, const LValue *args, size_t count) {
     if (start <= end) {
         size_t subl = end - start + 1;
         const char *src = s + start - 1;
-
         return MultiValue(make_string_pooled(L, src, subl));
     } else {
         return MultiValue(LValue(L->intern_string("", 0)));
@@ -237,14 +253,47 @@ MultiValue str_rep(LState *L, const LValue *args, size_t count) {
 //------------------ str_byte — string.byte: get byte codes of substring
 MultiValue str_byte(LState *L, const LValue *args, size_t count) {
     size_t l;
-    const char *s = get_string(L, args, count, l, 1, "string.byte");
-    int64_t pi = (count >= 2 && args[1].type != Nil) ? get_integer(L, args, count, 2, "string.byte") : 1;
-    size_t posi = posrelat(pi, l);
-    int64_t pe = (count >= 3 && args[2].type != Nil) ? get_integer(L, args, count, 3, "string.byte") : pi;
-    size_t pose = getendpos(pe, l);
+    const char *s;
+    int64_t pi;
+    int64_t pe;
+    if (count == 2 && args[0].type == ValueType::String && args[1].type == ValueType::Int64) {
+        l = args[0].string_len();
+        s = args[0].as_string();
+        pi = args[1].val.payload.i64;
+        if (pi >= 1 && static_cast<uint64_t>(pi) <= l)
+            return MultiValue(static_cast<int64_t>(static_cast<unsigned char>(s[pi - 1])));
+        pe = pi;
+    } else if (count == 3 && args[0].type == ValueType::String && args[1].type == ValueType::Int64
+        && args[2].type == ValueType::Int64) {
+        l = args[0].string_len();
+        s = args[0].as_string();
+        pi = args[1].val.payload.i64;
+        pe = args[2].val.payload.i64;
+    } else {
+        s = get_string(L, args, count, l, 1, "string.byte");
+        pi = (count >= 2 && args[1].type != Nil) ? get_integer(L, args, count, 2, "string.byte") : 1;
+        pe = (count >= 3 && args[2].type != Nil) ? get_integer(L, args, count, 3, "string.byte") : pi;
+    }
+    size_t posi;
+    size_t pose;
+    if (pi >= 1 && pe >= pi && static_cast<uint64_t>(pe) <= l) {
+        posi = static_cast<size_t>(pi);
+        pose = static_cast<size_t>(pe);
+    } else {
+        posi = posrelat(pi, l);
+        pose = getendpos(pe, l);
+    }
     if (posi > pose)
         return MultiValue();
-    int n = (int)(pose - posi) + 1;
+    size_t n = pose - posi + 1;
+    const unsigned char *bytes = reinterpret_cast<const unsigned char *>(s + posi - 1);
+    if (n == 1)
+        return MultiValue(static_cast<int64_t>(bytes[0]));
+    if (n == 2)
+        return MultiValue(LValue(static_cast<int64_t>(bytes[0])), LValue(static_cast<int64_t>(bytes[1])));
+    if (n == 3)
+        return MultiValue(static_cast<int64_t>(bytes[0]), static_cast<int64_t>(bytes[1]), static_cast<int64_t>(bytes[2]));
+
     LValue vals[8];
     LValue *vals_ptr = vals;
     std::vector<LValue> large_vals;
@@ -252,10 +301,8 @@ MultiValue str_byte(LState *L, const LValue *args, size_t count) {
         large_vals.resize(n);
         vals_ptr = large_vals.data();
     }
-    for (int i = 0; i < n; i++)
-        vals_ptr[i] = LValue(static_cast<int64_t>((unsigned char)s[posi + i - 1]));
-    if (n == 1)
-        return MultiValue(vals_ptr[0]);
+    for (size_t i = 0; i < n; i++)
+        vals_ptr[i] = LValue(static_cast<int64_t>(bytes[i]));
     return MultiValue(vals_ptr, n, L);
 }
 
@@ -341,9 +388,102 @@ static void throw_format_arg_error(LState *L, int idx, const char *what) {
 //------------------ str_format — string.format: printf-style formatting (stock lstrlib.c semantics)
 MultiValue str_format(LState *L, const LValue *args, size_t count) {
     size_t sfl;
-    const char *strfrmt = get_string(L, args, count, sfl, 1, "string.format");
+    LValue fmt_hold;
+    RootRange rr_fmt(L, &fmt_hold, 1);
+    const char *strfrmt = get_string(L, args, count, sfl, 1, "string.format", &fmt_hold);
     const char *end = strfrmt + sfl;
     int arg = 1;
+
+    if (sfl == 2 && strfrmt[0] == '%' && strfrmt[1] == 'q') {
+        if (count < 2)
+            throw_format_arg_error(L, 2, "no value");
+        const LValue &qv = args[1];
+        if (qv.type == ValueType::String) {
+            size_t slen = qv.string_len();
+            const char *ss = qv.as_string();
+            if (slen <= 120) {
+                char out[512];
+                char *o = out;
+                *o++ = '"';
+                for (size_t i = 0; i < slen; ++i) {
+                    unsigned char qc = static_cast<unsigned char>(ss[i]);
+                    if (qc == '"' || qc == '\\' || qc == '\n') {
+                        *o++ = '\\';
+                        *o++ = static_cast<char>(qc);
+                    } else if (std::iscntrl(qc)) {
+                        int nextc = (i + 1 < slen) ? static_cast<unsigned char>(ss[i + 1]) : 0;
+                        *o++ = '\\';
+                        if (std::isdigit(nextc)) {
+                            *o++ = static_cast<char>('0' + qc / 100);
+                            *o++ = static_cast<char>('0' + (qc / 10) % 10);
+                            *o++ = static_cast<char>('0' + qc % 10);
+                        } else {
+                            if (qc >= 100)
+                                *o++ = static_cast<char>('0' + qc / 100);
+                            if (qc >= 10)
+                                *o++ = static_cast<char>('0' + (qc / 10) % 10);
+                            *o++ = static_cast<char>('0' + qc % 10);
+                        }
+                    } else {
+                        *o++ = static_cast<char>(qc);
+                    }
+                }
+                *o++ = '"';
+                return MultiValue(L->intern_lvalue(out, static_cast<size_t>(o - out)));
+            }
+        }
+    }
+
+    if (sfl >= 2 && sfl <= 200 && count >= 2 && args[1].type == ValueType::String) {
+        const char *pc = static_cast<const char *>(std::memchr(strfrmt, '%', sfl));
+        if (pc && (size_t)(pc - strfrmt) + 1 < sfl && pc[1] == 's') {
+            size_t pre = static_cast<size_t>(pc - strfrmt);
+            size_t suf = sfl - pre - 2;
+            if (suf == 0 || std::memchr(pc + 2, '%', suf) == nullptr) {
+                size_t slen = args[1].string_len();
+                if (pre + slen + suf <= 240) {
+                    char out[256];
+                    char *o = out;
+                    if (pre) {
+                        std::memcpy(o, strfrmt, pre);
+                        o += pre;
+                    }
+                    if (slen) {
+                        std::memcpy(o, args[1].as_string(), slen);
+                        o += slen;
+                    }
+                    if (suf) {
+                        std::memcpy(o, pc + 2, suf);
+                        o += suf;
+                    }
+                    return MultiValue(L->intern_lvalue(out, static_cast<size_t>(o - out)));
+                }
+            }
+        }
+    }
+
+    if (sfl >= 2 && sfl <= 200 && count >= 2 && args[1].type == ValueType::Int64) {
+        const char *pc = (const char *)std::memchr(strfrmt, '%', sfl);
+        if (pc && (size_t)(pc - strfrmt) + 1 < sfl && pc[1] == 'd') {
+            size_t pre = (size_t)(pc - strfrmt);
+            size_t suf = sfl - pre - 2;
+            if (pre + 24 + suf <= 240
+                && (suf == 0 || std::memchr(pc + 2, '%', suf) == nullptr)) {
+                char out[256];
+                char *o = out;
+                if (pre)
+                    std::memcpy(o, strfrmt, pre);
+                o += pre;
+                auto r = std::to_chars(o, o + 24, args[1].val.payload.i64);
+                o = r.ptr;
+                if (suf) {
+                    std::memcpy(o, pc + 2, suf);
+                    o += suf;
+                }
+                return MultiValue(L->intern_lvalue(out, (size_t)(o - out)));
+            }
+        }
+    }
 
     StringBuilder result;
     if (sfl > 32)
@@ -393,6 +533,10 @@ MultiValue str_format(LState *L, const LValue *args, size_t count) {
         case 'i': {
             int64_t n = get_integer(L, args, count, arg, "string.format");
             checkformat(form, "-+0 ", true);
+            if (span == 0) {
+                written = static_cast<int>(std::to_chars(buf, buf + sizeof(buf), n).ptr - buf);
+                break;
+            }
             addlenmod(form, "ll");
             written = std::snprintf(buf, sizeof(buf), form, (long long)n);
             break;
@@ -431,6 +575,28 @@ MultiValue str_format(LState *L, const LValue *args, size_t count) {
             if (!args[arg - 1].to_number(d))
                 throw_format_arg_error(L, arg, "number expected");
             checkformat(form, "-+#0 ", true);
+            if ((spec == 'f' || spec == 'e' || spec == 'g') && std::isfinite(d)) {
+                bool plain = true;
+                int prec = 6;
+                if (span > 0) {
+                    plain = (form[1] == '.');
+                    if (plain) {
+                        prec = 0;
+                        for (size_t k = 2; k <= span; ++k)
+                            prec = prec * 10 + (form[k] - '0');
+                    }
+                }
+                if (plain && prec <= 32) {
+                    std::chars_format cf = (spec == 'f') ? std::chars_format::fixed
+                        : (spec == 'e')                 ? std::chars_format::scientific
+                                                        : std::chars_format::general;
+                    auto r = std::to_chars(buf, buf + sizeof(buf), d, cf, prec);
+                    if (r.ec == std::errc()) {
+                        written = static_cast<int>(r.ptr - buf);
+                        break;
+                    }
+                }
+            }
             written = std::snprintf(buf, sizeof(buf), form, d);
             break;
         }
@@ -622,9 +788,31 @@ static const char *classend(MatchState *ms, const char *p) {
     }
 }
 
+static constexpr uint16_t SPACE_CLASS_BIT = 1u << 6;
+
+//------------------ class_mask_bit: bit for one class letter in MatchClassTable::bit
+static uint16_t class_mask_bit(int low) {
+    switch (low) {
+    case 'a': return 1 << 0;
+    case 'c': return 1 << 1;
+    case 'd': return 1 << 2;
+    case 'g': return 1 << 3;
+    case 'l': return 1 << 4;
+    case 'p': return 1 << 5;
+    case 's': return SPACE_CLASS_BIT;
+    case 'u': return 1 << 7;
+    case 'w': return 1 << 8;
+    case 'x': return 1 << 9;
+    default: return 0;
+    }
+}
+
 //------------------ match_class — test char against Lua character class (%a, %d, etc.)
 struct MatchClassTable {
     unsigned short bit[256];
+    //------------------ first: bytes that can start a match, per class letter (a-z then A-Z); no entry for non-classes
+    unsigned char first[52][32];
+    bool has_first[52];
 
     MatchClassTable() { rebuild(); }
 
@@ -644,7 +832,7 @@ struct MatchClassTable {
             if (std::ispunct(c))
                 b |= 1 << 5;
             if (std::isspace(c))
-                b |= 1 << 6;
+                b |= SPACE_CLASS_BIT;
             if (std::isupper(c))
                 b |= 1 << 7;
             if (std::isalnum(c))
@@ -652,6 +840,22 @@ struct MatchClassTable {
             if (std::isxdigit(c))
                 b |= 1 << 9;
             bit[c] = b;
+        }
+        for (int i = 0; i < 52; ++i) {
+            int cl = (i < 26) ? ('a' + i) : ('A' + (i - 26));
+            uint16_t m = class_mask_bit(std::tolower(cl));
+            has_first[i] = (m != 0);
+            std::memset(first[i], 0, 32);
+            if (m == 0)
+                continue;
+            bool neg = (i >= 26);
+            for (int c = 0; c < 256; ++c) {
+                bool hit = (bit[c] & m) != 0;
+                if (neg)
+                    hit = !hit;
+                if (hit)
+                    first[i][c >> 3] |= static_cast<unsigned char>(1u << (c & 7));
+            }
         }
     }
 };
@@ -669,8 +873,40 @@ static void sync_match_class() {
     }
 }
 
+//------------------ scan_whitespace: direct class-table scan for the %s*() pattern fast path
+static CLX_INLINE_HOT size_t scan_whitespace(const char *s, size_t pos, size_t len) {
+    while (pos < len) {
+        if ((g_match_class.bit[static_cast<unsigned char>(s[pos])] & SPACE_CLASS_BIT) == 0)
+            break;
+        ++pos;
+    }
+    return pos;
+}
+
 static int match_class(int c, int cl) {
     const MatchClassTable &tbl = g_match_class;
+    if (cl >= 0 && cl < 128) {
+        int lc = cl;
+        bool lower = (cl >= 'a' && cl <= 'z');
+        if (cl >= 'A' && cl <= 'Z')
+            lc = cl + ('a' - 'A');
+        int res;
+        switch (lc) {
+        case 'a': res = (tbl.bit[(unsigned char)c] & (1 << 0)) != 0; break;
+        case 'c': res = (tbl.bit[(unsigned char)c] & (1 << 1)) != 0; break;
+        case 'd': res = (tbl.bit[(unsigned char)c] & (1 << 2)) != 0; break;
+        case 'g': res = (tbl.bit[(unsigned char)c] & (1 << 3)) != 0; break;
+        case 'l': res = (tbl.bit[(unsigned char)c] & (1 << 4)) != 0; break;
+        case 'p': res = (tbl.bit[(unsigned char)c] & (1 << 5)) != 0; break;
+        case 's': res = (tbl.bit[(unsigned char)c] & SPACE_CLASS_BIT) != 0; break;
+        case 'u': res = (tbl.bit[(unsigned char)c] & (1 << 7)) != 0; break;
+        case 'w': res = (tbl.bit[(unsigned char)c] & (1 << 8)) != 0; break;
+        case 'x': res = (tbl.bit[(unsigned char)c] & (1 << 9)) != 0; break;
+        case 'z': res = (c == 0); break;
+        default: return (cl == c);
+        }
+        return lower ? res : !res;
+    }
     int res;
     switch (std::tolower(cl)) {
     case 'a':
@@ -692,7 +928,7 @@ static int match_class(int c, int cl) {
         res = (tbl.bit[(unsigned char)c] & (1 << 5)) != 0;
         break;
     case 's':
-        res = (tbl.bit[(unsigned char)c] & (1 << 6)) != 0;
+        res = (tbl.bit[(unsigned char)c] & SPACE_CLASS_BIT) != 0;
         break;
     case 'u':
         res = (tbl.bit[(unsigned char)c] & (1 << 7)) != 0;
@@ -830,8 +1066,8 @@ static const char *match_capture(MatchState *ms, const char *s, int l) {
     return NULL;
 }
 
-//------------------ match — main recursive pattern-matching engine
-static const char *match(MatchState *ms, const char *s, const char *p) {
+//------------------ match — main recursive pattern-matching engine; aligned so layout shifts do not move the hot loop
+CLX_HOT_ALIGN static const char *match(MatchState *ms, const char *s, const char *p) {
     if (ms->matchdepth-- == 0)
         throw_runtime_error(file_line_prefix(ms->L) + "pattern too complex");
 init:
@@ -1002,17 +1238,182 @@ static int nospecials(const char *p, size_t l) {
     return 1;
 }
 
+//------------------ add_class_bits — add the bytes matched by an escaped %x inside a bracket class to a bitmap
+static void add_class_bits(unsigned char cl, unsigned char *bits) {
+    int i = -1;
+    if (cl >= 'a' && cl <= 'z')
+        i = cl - 'a';
+    else if (cl >= 'A' && cl <= 'Z')
+        i = 26 + (cl - 'A');
+    if (i >= 0 && g_match_class.has_first[i]) {
+        for (int b = 0; b < 32; ++b)
+            bits[b] |= g_match_class.first[i][b];
+        return;
+    }
+    if (std::tolower(cl) == 'z') {
+        if (cl == 'z')
+            bits[0] |= 1u;
+        else {
+            for (int b = 0; b < 32; ++b)
+                bits[b] = 0xFF;
+            bits[0] &= static_cast<unsigned char>(~1u);
+        }
+        return;
+    }
+    bits[cl >> 3] |= static_cast<unsigned char>(1u << (cl & 7));
+}
+
+//------------------ bracket_first_bitmap — bytes that can start a match for a head bracket class like ["\\] or [^...]
+static bool bracket_first_bitmap(const char *p, size_t lp, ClxByteSet &set) {
+    if (lp < 2 || p[0] != '[')
+        return false;
+    size_t i = 1;
+    bool neg = false;
+    if (p[i] == '^') {
+        neg = true;
+        i = 2;
+    }
+    if (i >= lp)
+        return false;
+    //------------------ find the closing ']' with the same escape rules as classend
+    size_t ec = i;
+    for (;;) {
+        if (ec >= lp)
+            return false;
+        if (p[ec] == L_ESC && ec + 1 < lp && p[ec + 1] != '\0')
+            ec++;
+        ec++;
+        if (ec < lp && p[ec] == ']')
+            break;
+    }
+    if (ec + 1 < lp && (p[ec + 1] == '*' || p[ec + 1] == '?' || p[ec + 1] == '-'))
+        return false;
+    unsigned char bits[32];
+    std::memset(bits, 0, sizeof(bits));
+    size_t j = neg ? 2 : 1;
+    while (j < ec) {
+        if (p[j] == L_ESC) {
+            j++;
+            if (j >= ec)
+                return false;
+            add_class_bits((unsigned char)p[j], bits);
+        } else if (j + 2 < ec && p[j + 1] == '-') {
+            unsigned char lo = (unsigned char)p[j];
+            unsigned char hi = (unsigned char)p[j + 2];
+            for (int c = lo; c <= hi; ++c)
+                bits[c >> 3] |= static_cast<unsigned char>(1u << (c & 7));
+            j += 2;
+        } else {
+            unsigned char c = (unsigned char)p[j];
+            bits[c >> 3] |= static_cast<unsigned char>(1u << (c & 7));
+        }
+        j++;
+    }
+    if (neg) {
+        for (int b = 0; b < 32; ++b)
+            bits[b] = static_cast<unsigned char>(~bits[b]);
+    }
+    clx_memcpy(set.bits, bits, 32);
+    clx_prepare_byte_set(&set);
+    return true;
+}
+
+//------------------ class_first_bitmap — bytes that can start a match for a head class like %d, %a, ["\\] or [^...]
+static bool class_first_bitmap(const char *p, size_t lp, ClxByteSet &set) {
+    while (lp > 0 && p[0] == '(') {
+        if (lp < 2 || p[1] == ')')
+            return false;
+        p++;
+        lp--;
+    }
+    if (lp >= 1 && p[0] == '[')
+        return bracket_first_bitmap(p, lp, set);
+    if (lp < 2 || p[0] != L_ESC)
+        return false;
+    unsigned char cl = (unsigned char)p[1];
+    size_t i;
+    if (cl >= 'a' && cl <= 'z')
+        i = cl - 'a';
+    else if (cl >= 'A' && cl <= 'Z')
+        i = 26 + (cl - 'A');
+    else
+        return false;
+    if (lp >= 3 && (p[2] == '*' || p[2] == '?' || p[2] == '-'))
+        return false;
+    if (!g_match_class.has_first[i])
+        return false;
+    clx_memcpy(set.bits, g_match_class.first[i], 32);
+    clx_prepare_byte_set(&set);
+    return true;
+}
+
+//------------------ SkipSetCache: the skip bitmap of a repeated pattern, so a hot find/match loop does not rebuild and re-scan 256 bits on every call
+struct SkipSetCacheEntry {
+    uint64_t gen;
+    uint8_t len;
+    bool has;
+    char pat[16];
+    ClxByteSet set;
+};
+static thread_local SkipSetCacheEntry g_skip_cache[32];
+
+static const ClxByteSet *class_first_bitmap_cached(const char *p, size_t lp, ClxByteSet &tmp) {
+    if (lp == 0 || lp > 16) {
+        if (!class_first_bitmap(p, lp, tmp))
+            return nullptr;
+        return &tmp;
+    }
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < lp; ++i) {
+        h ^= static_cast<unsigned char>(p[i]);
+        h *= 16777619u;
+    }
+    h ^= h >> 16;
+    SkipSetCacheEntry &e = g_skip_cache[h & 31];
+    const uint64_t gen = g_match_class_generation;
+    if (e.len == lp && e.gen == gen && std::memcmp(e.pat, p, lp) == 0)
+        return e.has ? &e.set : nullptr;
+    e.gen = gen;
+    e.len = static_cast<uint8_t>(lp);
+    std::memcpy(e.pat, p, lp);
+    if (!class_first_bitmap(p, lp, tmp)) {
+        e.has = false;
+        return nullptr;
+    }
+    e.set = tmp;
+    e.has = true;
+    return &e.set;
+}
+
 //------------------ literal_first_byte — check if pattern starts with a literal byte (for optimization)
 static int literal_first_byte(const char *p, size_t lp, char *out_c) {
-    if (lp == 0)
+    size_t i = 0;
+    while (i < lp && p[i] == '(') {
+        if (i + 1 >= lp || p[i + 1] == ')')
+            return 0;
+        i++;
+    }
+    if (i >= lp)
         return 0;
-    unsigned char c0 = (unsigned char)p[0];
-    if (c0 == '\0' || c0 == L_ESC)
-        return 0;
-    if (std::strchr(SPECIALS, c0))
-        return 0;
-    if (lp >= 2) {
-        char q = p[1];
+    unsigned char c0 = (unsigned char)p[i];
+    size_t next;
+    if (c0 == L_ESC) {
+        if (i + 1 >= lp)
+            return 0;
+        unsigned char e = (unsigned char)p[i + 1];
+        if (e == '\0')
+            return 0;
+        if ((e >= 'a' && e <= 'z') || (e >= 'A' && e <= 'Z') || (e >= '0' && e <= '9'))
+            return 0;
+        c0 = e;
+        next = i + 2;
+    } else {
+        if (c0 == '\0' || std::strchr(SPECIALS, c0))
+            return 0;
+        next = i + 1;
+    }
+    if (next < lp) {
+        char q = p[next];
         if (q == '*' || q == '+' || q == '-' || q == '?')
             return 0;
     }
@@ -1020,12 +1421,49 @@ static int literal_first_byte(const char *p, size_t lp, char *out_c) {
     return 1;
 }
 
+//------------------ is_whitespace_capture_pattern: true for the exact pattern %s*()
+static CLX_INLINE bool is_whitespace_capture_pattern(const char *p, size_t lp) {
+    return lp == 5 && p[0] == '%' && p[1] == 's' && p[2] == '*' && p[3] == '(' && p[4] == ')';
+}
+
+static CLX_INLINE MultiValue whitespace_capture_result(size_t init, size_t e, int find) {
+    if (find)
+        return MultiValue(static_cast<int64_t>(init + 1), static_cast<int64_t>(e),
+            static_cast<int64_t>(e + 1));
+    return MultiValue(static_cast<int64_t>(e + 1));
+}
+
 //------------------ str_find_aux — shared implementation of find/match
 static MultiValue str_find_aux(LState *L, const LValue *args, size_t count, int find) {
+    if (count >= 2 && args[0].type == ValueType::String && args[1].type == ValueType::String) {
+        const char *p = args[1].as_string();
+        size_t lp = args[1].string_len();
+        if (is_whitespace_capture_pattern(p, lp) && (!find || count < 4 || !args[3].as_bool())) {
+            int64_t init_i = 1;
+            bool init_ok = true;
+            if (count >= 3 && args[2].type != ValueType::Nil) {
+                if (args[2].type == ValueType::Int64)
+                    init_i = args[2].val.payload.i64;
+                else
+                    init_ok = false;
+            }
+            if (init_ok) {
+                const char *s = args[0].as_string();
+                size_t ls = args[0].string_len();
+                size_t init = posrelat(init_i, ls) - 1;
+                if (init > ls)
+                    return MultiValue(LValue());
+                sync_match_class();
+                return whitespace_capture_result(init, scan_whitespace(s, init, ls), find);
+            }
+        }
+    }
     const char *fname = find ? "string.find" : "string.match";
     size_t ls, lp;
-    const char *s = get_string(L, args, count, ls, 1, fname);
-    const char *p = get_string(L, args, count, lp, 2, fname);
+    LValue holds[2];
+    RootRange rr_hold(L, holds, 2);
+    const char *s = get_string(L, args, count, ls, 1, fname, &holds[0]);
+    const char *p = get_string(L, args, count, lp, 2, fname, &holds[1]);
     int64_t init_i = (count >= 3 && args[2].type != Nil) ? get_integer(L, args, count, 3, fname) : 1;
     size_t init = posrelat(init_i, ls) - 1;
     if (init > ls)
@@ -1033,16 +1471,6 @@ static MultiValue str_find_aux(LState *L, const LValue *args, size_t count, int 
     sync_match_class();
 
     bool plain = (count >= 4) ? args[3].as_bool() : false;
-
-    if (lp == 5 && p[0] == '%' && p[1] == 's' && p[2] == '*' && p[3] == '(' && p[4] == ')' && !(find && plain)) {
-        size_t e = init;
-        while (e < ls && std::isspace((unsigned char)s[e]))
-            e++;
-        if (find)
-            return MultiValue(static_cast<int64_t>(init + 1), static_cast<int64_t>(e),
-                static_cast<int64_t>(e + 1));
-        return MultiValue(static_cast<int64_t>(e + 1));
-    }
 
     if (find && (plain || nospecials(p, lp))) {
         const char *s2 = lmemfind(s + init, ls - init, p, lp);
@@ -1061,12 +1489,16 @@ static MultiValue str_find_aux(LState *L, const LValue *args, size_t count, int 
         prepstate(&ms, L, s, ls, p, lp);
         char first_c;
         bool can_skip = !anchor && literal_first_byte(p, lp, &first_c);
+        ClxByteSet skip_tmp;
+        const ClxByteSet *skip_set = nullptr;
+        bool can_skip_class = !anchor && !can_skip && (skip_set = class_first_bitmap_cached(p, lp, skip_tmp)) != nullptr;
         do {
             reprepstate(&ms);
             const char *res = match(&ms, s1, p);
             if (res) {
                 if (find) {
                     LValue results[LUA_MAXCAPTURES + 2];
+                    RootRange rr_results(L, results, LUA_MAXCAPTURES + 2);
                     size_t rc = 0;
                     results[rc++] = LValue(static_cast<int64_t>((s1 - s) + 1));
                     results[rc++] = LValue(static_cast<int64_t>(res - s));
@@ -1081,6 +1513,7 @@ static MultiValue str_find_aux(LState *L, const LValue *args, size_t count, int 
                 } else {
                     int nlevels = (ms.level == 0) ? 1 : ms.level;
                     LValue results[LUA_MAXCAPTURES];
+                    RootRange rr_results(L, results, LUA_MAXCAPTURES);
                     size_t rc = 0;
                     for (int ci = 0; ci < nlevels; ci++) {
                         const char *cap;
@@ -1094,6 +1527,11 @@ static MultiValue str_find_aux(LState *L, const LValue *args, size_t count, int 
             if (can_skip && s1 < ms.src_end) {
                 const char *nx = (const char *)std::memchr(s1 + 1, first_c, (size_t)(ms.src_end - (s1 + 1)));
                 if (!nx)
+                    break;
+                s1 = nx;
+            } else if (can_skip_class && s1 < ms.src_end) {
+                const char *nx = clx_find_first_in_set(s1 + 1, (size_t)(ms.src_end - (s1 + 1)), skip_set);
+                if (nx >= ms.src_end)
                     break;
                 s1 = nx;
             } else {
@@ -1119,22 +1557,36 @@ struct GMatchState {
     const char *src;
     const char *p;
     const char *lastmatch;
+    //------------------ skip_set: bytes that can start a match when the pattern head is a class like %d, %a or [...]
+    ClxByteSet skip_set;
+    size_t plen;
+    uint64_t skip_gen;
+    bool can_skip;
     MatchState ms;
 };
 
-//------------------ gmatch_aux — gmatch iterator body (called per-iteration)
-static MultiValue gmatch_aux(LState *L, const LValue *args, size_t count, void *ud) {
+//------------------ gmatch_aux — gmatch iterator body (called per-iteration); aligned for the same reason
+CLX_HOT_ALIGN static MultiValue gmatch_aux(LState *L, const LValue *args, size_t count, void *ud) {
     GMatchState *gm = (GMatchState *)ud;
-    const char *src;
+    const char *src = gm->src;
     sync_match_class();
+    if (gm->skip_gen != g_match_class_generation) {
+        gm->skip_gen = g_match_class_generation;
+        ClxByteSet gm_tmp;
+        const ClxByteSet *gm_set = class_first_bitmap_cached(gm->p, gm->plen, gm_tmp);
+        gm->can_skip = gm_set != nullptr;
+        if (gm_set)
+            gm->skip_set = *gm_set;
+    }
     gm->ms.L = L;
-    for (src = gm->src; src <= gm->ms.src_end; src++) {
+    while (src <= gm->ms.src_end) {
         const char *e;
         reprepstate(&gm->ms);
         if ((e = match(&gm->ms, src, gm->p)) != NULL && e != gm->lastmatch) {
             gm->src = gm->lastmatch = e;
             int nlevels = (gm->ms.level == 0) ? 1 : gm->ms.level;
             LValue results[LUA_MAXCAPTURES];
+            RootRange rr_results(L, results, LUA_MAXCAPTURES);
             size_t rc = 0;
             for (int ci = 0; ci < nlevels; ci++) {
                 const char *cap;
@@ -1146,42 +1598,191 @@ static MultiValue gmatch_aux(LState *L, const LValue *args, size_t count, void *
                 return MultiValue(results[0]);
             return MultiValue(results, rc, L);
         }
+        if (gm->can_skip && src < gm->ms.src_end) {
+            const char *nx = clx_find_first_in_set(src + 1, (size_t)(gm->ms.src_end - (src + 1)), &gm->skip_set);
+            if (nx >= gm->ms.src_end)
+                break;
+            src = nx;
+        } else
+            src++;
     }
     return MultiValue();
+}
+
+//------------------ GmatchNativeState: one allocation holds the iterator state and both string copies
+struct GmatchNativeState {
+    GMatchState gm;
+    char *data() { return reinterpret_cast<char *>(this + 1); }
+};
+
+//------------------ gmatch_native_invoke — LCFunction entry for a native gmatch iterator
+static MultiValue gmatch_native_invoke(void *p, LState *L, const LValue *a, size_t c) {
+    return gmatch_aux(L, a, c, &static_cast<GmatchNativeState *>(p)->gm);
+}
+
+static void gmatch_native_free(void *p) { ::operator delete(p); }
+
+//------------------ GmatchRunState: compact state for a simple %class+ pattern (no MatchState needed)
+struct GmatchRunState {
+    const char *src;
+    const char *src_end;
+    ClxByteSet set;
+    uint64_t gen;
+    char pat[3];
+    char *data() { return reinterpret_cast<char *>(this + 1); }
+};
+
+//------------------ gmatch_run_pool: thread-local slot arena for the compact iterator states; freed states return to a free list, so a GC cycle's states are reused instead of malloc/free churn
+struct GmatchRunPool {
+    static constexpr size_t SLOT = 128;
+    static constexpr size_t CHUNK_SLOTS = 128;
+    void *free_head = nullptr;
+    char *cur = nullptr;
+    char *end = nullptr;
+    std::vector<char *> chunks;
+
+    ~GmatchRunPool() {
+        for (char *c : chunks)
+            delete[] c;
+    }
+
+    void *alloc() {
+        if (free_head) {
+            void *p = free_head;
+            free_head = *reinterpret_cast<void **>(p);
+            return p;
+        }
+        if (cur == end) {
+            char *c = new char[SLOT * CHUNK_SLOTS];
+            chunks.push_back(c);
+            cur = c;
+            end = c + SLOT * CHUNK_SLOTS;
+        }
+        void *p = cur;
+        cur += SLOT;
+        return p;
+    }
+
+    void free(void *p) {
+        *reinterpret_cast<void **>(p) = free_head;
+        free_head = p;
+    }
+};
+static thread_local GmatchRunPool g_gmatch_run_pool;
+
+static void *gmatch_run_alloc(size_t need) {
+    if (need <= GmatchRunPool::SLOT)
+        return g_gmatch_run_pool.alloc();
+    return ::operator new(need);
+}
+
+static void gmatch_run_free_pooled(void *p) { g_gmatch_run_pool.free(p); }
+
+static void gmatch_run_free_large(void *p) { ::operator delete(p); }
+
+static MultiValue gmatch_run_aux(LState *L, void *p) {
+    GmatchRunState *st = static_cast<GmatchRunState *>(p);
+    if (st->gen != g_match_class_generation) {
+        sync_match_class();
+        st->gen = g_match_class_generation;
+        ClxByteSet tmp;
+        const ClxByteSet *s = class_first_bitmap_cached(st->pat, 3, tmp);
+        if (s)
+            st->set = *s;
+    }
+    const char *s = st->src;
+    const char *end = st->src_end;
+    if (s >= end)
+        return MultiValue();
+    const unsigned char *bits = st->set.bits;
+    const char *nx = clx_find_first_in_set(s, (size_t)(end - s), &st->set);
+    if (nx >= end) {
+        st->src = end;
+        return MultiValue();
+    }
+    const char *e = nx + 1;
+    while (e < end) {
+        unsigned char c = (unsigned char)*e;
+        if ((bits[c >> 3] & (1u << (c & 7))) == 0)
+            break;
+        ++e;
+    }
+    st->src = e;
+    return MultiValue(L->intern_lvalue(nx, (size_t)(e - nx)));
+}
+
+static MultiValue gmatch_run_invoke(void *p, LState *L, const LValue *, size_t) {
+    return gmatch_run_aux(L, p);
 }
 
 //------------------ str_gmatch — string.gmatch: global match iterator
 MultiValue str_gmatch(LState *L, const LValue *args, size_t count) {
     size_t ls, lp;
-    const char *s = get_string(L, args, count, ls, 1, "string.gmatch");
-    const char *p = get_string(L, args, count, lp, 2, "string.gmatch");
-    s = L->intern_string(s, ls);
-    p = L->intern_string(p, lp);
+    LValue holds[2];
+    RootRange rr_hold(L, holds, 2);
+    const char *s = get_string(L, args, count, ls, 1, "string.gmatch", &holds[0]);
+    const char *p = get_string(L, args, count, lp, 2, "string.gmatch", &holds[1]);
     int64_t init_i = (count >= 3 && args[2].type != Nil) ? get_integer(L, args, count, 3, "string.gmatch") : 1;
     size_t init = posrelat(init_i, ls) - 1;
     if (init > ls)
         init = ls + 1;
 
-    auto gm = std::make_shared<GMatchState>();
-    prepstate(&gm->ms, L, s, ls, p, lp);
-    gm->src = s + init;
-    gm->p = p;
-    gm->lastmatch = NULL;
+    if (lp == 3 && p[0] == L_ESC && p[2] == '+'
+        && ((p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z'))) {
+        ClxByteSet set_tmp;
+        sync_match_class();
+        const ClxByteSet *set = class_first_bitmap_cached(p, lp, set_tmp);
+        if (set) {
+            size_t need = sizeof(GmatchRunState) + ls + 1;
+            void *mem = gmatch_run_alloc(need);
+            GmatchRunState *st = new (mem) GmatchRunState;
+            char *buf = st->data();
+            std::memcpy(buf, s, ls);
+            buf[ls] = '\0';
+            st->src = buf + init;
+            st->src_end = buf + ls;
+            st->set = *set;
+            st->gen = g_match_class_generation;
+            st->pat[0] = p[0];
+            st->pat[1] = p[1];
+            st->pat[2] = p[2];
+            return MultiValue(L->create_native_closure(
+                st, gmatch_run_invoke, need <= GmatchRunPool::SLOT ? gmatch_run_free_pooled : gmatch_run_free_large));
+        }
+    }
 
-    auto iter = [gm](LState *L2, const LValue *a2, size_t c2) -> MultiValue {
-        (void)a2;
-        (void)c2;
-        return gmatch_aux(L2, a2, c2, gm.get());
-    };
-    LValue iter_val = L->create_closure(iter);
-    return MultiValue(iter_val);
+    //------------------ one allocation keeps the state and both string copies alive, with no GC cells
+    void *mem = ::operator new(sizeof(GmatchNativeState) + ls + lp + 1);
+    GmatchNativeState *st = new (mem) GmatchNativeState;
+    char *buf = st->data();
+    std::memcpy(buf, s, ls);
+    char *pat = buf + ls + 1;
+    std::memcpy(pat, p, lp);
+    GMatchState &gm = st->gm;
+    prepstate(&gm.ms, L, buf, ls, pat, lp);
+    gm.src = buf + init;
+    gm.p = pat;
+    gm.lastmatch = NULL;
+    gm.plen = lp;
+    sync_match_class();
+    gm.skip_gen = g_match_class_generation;
+    {
+        ClxByteSet gm_tmp;
+        const ClxByteSet *gm_set = class_first_bitmap_cached(pat, lp, gm_tmp);
+        gm.can_skip = gm_set != nullptr;
+        if (gm_set)
+            gm.skip_set = *gm_set;
+    }
+    return MultiValue(L->create_native_closure(st, gmatch_native_invoke, gmatch_native_free));
 }
 
-//------------------ str_gsub — string.gsub: global search-and-replace
-MultiValue str_gsub(LState *L, const LValue *args, size_t count) {
+//------------------ str_gsub — string.gsub: global search-and-replace; aligned so layout shifts do not move the hot loop
+CLX_HOT_ALIGN MultiValue str_gsub(LState *L, const LValue *args, size_t count) {
     size_t srcl, lp;
-    const char *src = get_string(L, args, count, srcl, 1, "string.gsub");
-    const char *p = get_string(L, args, count, lp, 2, "string.gsub");
+    LValue holds[2];
+    RootRange rr_hold(L, holds, 2);
+    const char *src = get_string(L, args, count, srcl, 1, "string.gsub", &holds[0]);
+    const char *p = get_string(L, args, count, lp, 2, "string.gsub", &holds[1]);
 
     //------------------ stock's luaL_argexpected reports "no value" for an absent third argument
     if (count < 3)
@@ -1195,6 +1796,41 @@ MultiValue str_gsub(LState *L, const LValue *args, size_t count) {
         lp--;
     }
 
+    if (!anchor && lp == 1 && tr_type == ValueType::String && max_s > 0) {
+        const char pc = p[0];
+        //------------------ a lone repeat quantifier has nothing to repeat, so Lua treats it as the literal character
+        const bool magic = pc == '^' || pc == '$' || pc == '(' || pc == ')' || pc == '%' || pc == '.' || pc == '['
+            || pc == ']';
+        const char *rep = args[2].as_string();
+        const size_t repl = args[2].string_len();
+        if (!magic && std::memchr(rep, '%', repl) == nullptr) {
+            const char *end = src + srcl;
+            const char *hit = srcl ? static_cast<const char *>(std::memchr(src, pc, srcl)) : nullptr;
+            if (!hit) {
+                LValue same = (args[0].type == String) ? args[0] : LValue(L->intern_string(src, srcl));
+                return MultiValue({ same, LValue(static_cast<int64_t>(0)) });
+            }
+            StringBuilder result;
+            const char *pos = src;
+            int64_t n = 0;
+            while (hit && n < max_s) {
+                result.append(pos, static_cast<uint32_t>(hit - pos));
+                if (repl > 0)
+                    result.append(rep, static_cast<uint32_t>(repl));
+                ++n;
+                pos = hit + 1;
+                if (pos >= end) {
+                    hit = nullptr;
+                    break;
+                }
+                hit = static_cast<const char *>(std::memchr(pos, pc, static_cast<size_t>(end - pos)));
+            }
+            if (pos < end)
+                result.append(pos, static_cast<uint32_t>(end - pos));
+            return MultiValue({ result.to_lvalue(L), LValue(n) });
+        }
+    }
+
     MatchState ms;
     int64_t n = 0;
     bool changed = false;
@@ -1203,7 +1839,16 @@ MultiValue str_gsub(LState *L, const LValue *args, size_t count) {
 
     prepstate(&ms, L, src, srcl, p, lp);
     char first_c;
+    sync_match_class();
     bool can_skip = !anchor && literal_first_byte(p, lp, &first_c);
+    ClxByteSet skip_tmp;
+    const ClxByteSet *skip_set_ptr = nullptr;
+    bool can_skip_class = !anchor && !can_skip && (skip_set_ptr = class_first_bitmap_cached(p, lp, skip_tmp)) != nullptr;
+    ClxByteSet skip_copy;
+    if (skip_set_ptr)
+        skip_copy = *skip_set_ptr;
+    ClxByteSet &skip_set = skip_copy;
+    uint64_t skip_gen = g_match_class_generation;
 
     StringBuilder result;
     if (srcl > 64)
@@ -1211,6 +1856,14 @@ MultiValue str_gsub(LState *L, const LValue *args, size_t count) {
 
     while (n < max_s) {
         sync_match_class();
+        if (skip_gen != g_match_class_generation) {
+            skip_gen = g_match_class_generation;
+            ClxByteSet new_tmp;
+            const ClxByteSet *new_set = (!anchor && !can_skip) ? class_first_bitmap_cached(p, lp, new_tmp) : nullptr;
+            can_skip_class = new_set != nullptr;
+            if (new_set)
+                skip_copy = *new_set;
+        }
         reprepstate(&ms);
         const char *e;
         if ((e = match(&ms, src_pos, p)) != NULL && e != lastmatch) {
@@ -1255,7 +1908,8 @@ MultiValue str_gsub(LState *L, const LValue *args, size_t count) {
 
             } else if (tr_type == Function) {
                 int nlevels = (ms.level == 0) ? 1 : ms.level;
-                std::vector<LValue> fargs(nlevels);
+                LValue fargs[LUA_MAXCAPTURES];
+                RootRange rr_fargs(L, fargs, static_cast<size_t>(nlevels));
                 for (int ci = 0; ci < nlevels; ci++) {
                     const char *cap;
                     ptrdiff_t capl = get_onecapture(&ms, ci, src_pos, e, &cap);
@@ -1272,7 +1926,7 @@ MultiValue str_gsub(LState *L, const LValue *args, size_t count) {
                         : L(l) { ++L->c_yield_blocked; }
                     ~YieldBlock() { --L->c_yield_blocked; }
                 } yb(L);
-                MultiValue fret = call_function_rooted(L, args[2], fargs.data(), fargs.size(), &gsub_site);
+                MultiValue fret = call_function_rooted(L, args[2], fargs, static_cast<size_t>(nlevels), &gsub_site);
                 LValue rv = (fret.count > 0) ? fret[0] : LValue();
                 if (rv.type == Nil || (rv.type == Boolean && !rv.as_bool())) {
                     size_t ml = e - src_pos;
@@ -1291,6 +1945,7 @@ MultiValue str_gsub(LState *L, const LValue *args, size_t count) {
                 ptrdiff_t capl = get_onecapture(&ms, 0, src_pos, e, &cap);
                 LValue key = (capl == CAP_POSITION) ? LValue(static_cast<int64_t>((cap - src) + 1))
                                                     : LValue(L->intern_string(cap, (size_t)capl));
+                RootRange rr_key(L, &key, 1);
                 //------------------ stock indexes the replacement table with lua_gettable, so __index (even a function) supplies the value
                 LValue val = table_get(L, args[2], key);
                 if (val.type == Nil || (val.type == Boolean && !val.as_bool())) {
@@ -1321,6 +1976,12 @@ MultiValue str_gsub(LState *L, const LValue *args, size_t count) {
                 src_pos += span;
                 if (!nx)
                     break;
+            } else if (can_skip_class) {
+                const char *nx = clx_find_first_in_set(src_pos + 1, (size_t)(ms.src_end - (src_pos + 1)), &skip_set);
+                result.append(src_pos, static_cast<uint32_t>(nx - src_pos));
+                src_pos = nx;
+                if (nx >= ms.src_end)
+                    break;
             } else {
                 result.append(src_pos, 1);
                 src_pos++;
@@ -1331,8 +1992,11 @@ MultiValue str_gsub(LState *L, const LValue *args, size_t count) {
             break;
     }
 
-    if (!changed)
-        return MultiValue({ LValue(L->intern_string(src, srcl)), LValue(static_cast<int64_t>(0)) });
+    if (!changed) {
+        //------------------ a string input is already interned or inline, so the unchanged result is the argument itself
+        LValue same = (args[0].type == String) ? args[0] : LValue(L->intern_string(src, srcl));
+        return MultiValue({ same, LValue(static_cast<int64_t>(0)) });
+    }
 
     size_t tail = ms.src_end - src_pos;
     if (tail > 0)
@@ -1570,7 +2234,9 @@ static int64_t unpackint(const char *str, int islittle, int size, int issigned) 
 //------------------ str_pack — string.pack: pack values into binary string
 MultiValue str_pack(LState *L, const LValue *args, size_t count) {
     size_t fmt_len;
-    const char *fmt = get_string(L, args, count, fmt_len, 1, "string.pack");
+    LValue fmt_hold;
+    RootRange rr_fmt(L, &fmt_hold, 1);
+    const char *fmt = get_string(L, args, count, fmt_len, 1, "string.pack", &fmt_hold);
     int arg = 1;
     size_t totalsize = 0;
     Header h;
@@ -1684,7 +2350,9 @@ MultiValue str_pack(LState *L, const LValue *args, size_t count) {
 //------------------ str_packsize — string.packsize: compute packed size
 MultiValue str_packsize(LState *L, const LValue *args, size_t count) {
     size_t fmt_len;
-    const char *fmt = get_string(L, args, count, fmt_len, 1, "string.packsize");
+    LValue fmt_hold;
+    RootRange rr_fmt(L, &fmt_hold, 1);
+    const char *fmt = get_string(L, args, count, fmt_len, 1, "string.packsize", &fmt_hold);
     size_t totalsize = 0;
     Header h;
     initheader(L, &h);
@@ -1705,16 +2373,21 @@ MultiValue str_packsize(LState *L, const LValue *args, size_t count) {
 //------------------ str_unpack — string.unpack: unpack values from binary string
 MultiValue str_unpack(LState *L, const LValue *args, size_t count) {
     size_t fmt_len;
-    const char *fmt = get_string(L, args, count, fmt_len, 1, "string.unpack");
+    LValue holds[2];
+    RootRange rr_hold(L, holds, 2);
+    const char *fmt = get_string(L, args, count, fmt_len, 1, "string.unpack", &holds[0]);
     size_t ld;
-    const char *data = get_string(L, args, count, ld, 2, "string.unpack");
+    const char *data = get_string(L, args, count, ld, 2, "string.unpack", &holds[1]);
     int64_t pos_i = (count >= 3 && args[2].type != Nil) ? get_integer(L, args, count, 3, "string.unpack") : 1;
     size_t pos = posrelat(pos_i, ld) - 1;
     if (pos > ld)
         throw_runtime_error("initial position out of string");
     Header h;
     initheader(L, &h);
-    std::vector<LValue> results;
+    //------------------ one result per format option at most: reserve and root the whole slot block
+    std::vector<LValue> results(fmt_len + 2);
+    RootRange rr_results(L, results.data(), results.size());
+    size_t rc = 0;
     while (*fmt != '\0') {
         unsigned ntoalign;
         size_t size;
@@ -1726,36 +2399,36 @@ MultiValue str_unpack(LState *L, const LValue *args, size_t count) {
         case Kint:
         case Kuint: {
             int64_t res = unpackint(data + pos, h.islittle, (int)size, (opt == Kint));
-            results.push_back(LValue(res));
+            results[rc++] = LValue(res);
             break;
         }
         case Kfloat: {
             float f;
             copywithendian((char *)&f, data + pos, sizeof(f), h.islittle);
-            results.push_back(LValue((double)f));
+            results[rc++] = LValue((double)f);
             break;
         }
         case Knumber: {
             double f;
             copywithendian((char *)&f, data + pos, sizeof(f), h.islittle);
-            results.push_back(LValue(f));
+            results[rc++] = LValue(f);
             break;
         }
         case Kdouble: {
             double f;
             copywithendian((char *)&f, data + pos, sizeof(f), h.islittle);
-            results.push_back(LValue(f));
+            results[rc++] = LValue(f);
             break;
         }
         case Kchar: {
-            results.push_back(LValue(L->intern_string(data + pos, size)));
+            results[rc++] = LValue(L->intern_string(data + pos, size));
             break;
         }
         case Kstring: {
             uint64_t len = (uint64_t)unpackint(data + pos, h.islittle, (int)size, 0);
             if (len > ld - pos - size)
                 throw_runtime_error("data string too short");
-            results.push_back(LValue(L->intern_string(data + pos + size, (size_t)len)));
+            results[rc++] = LValue(L->intern_string(data + pos + size, (size_t)len));
             pos += (size_t)len;
             break;
         }
@@ -1763,7 +2436,7 @@ MultiValue str_unpack(LState *L, const LValue *args, size_t count) {
             size_t len = std::strlen(data + pos);
             if (pos + len >= ld)
                 throw_runtime_error("unfinished string for format 'z'");
-            results.push_back(LValue(L->intern_string(data + pos, len)));
+            results[rc++] = LValue(L->intern_string(data + pos, len));
             pos += len + 1;
             break;
         }
@@ -1774,8 +2447,8 @@ MultiValue str_unpack(LState *L, const LValue *args, size_t count) {
         }
         pos += size;
     }
-    results.push_back(LValue(static_cast<int64_t>(pos + 1)));
-    return MultiValue(results.data(), results.size(), L);
+    results[rc++] = LValue(static_cast<int64_t>(pos + 1));
+    return MultiValue(results.data(), rc, L);
 }
 
 //------------------ luastd_string — register string library and metatable
