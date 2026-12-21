@@ -360,6 +360,18 @@ if exist "%ODR_BIN%" (
 )
 del /f /q "%SCRIPT_DIR%\struct_odr_compile.log" >nul 2>&1
 
+:: ----------------------------------------------------------------------
+:: C++ error line inside a multiline extern block
+:: ----------------------------------------------------------------------
+echo.
+echo --- extern error line ---
+call "%SCRIPT_DIR%\test-extern-error-line.bat"
+if !errorlevel! equ 0 (
+    set /a PASS+=1
+) else (
+    set /a FAIL+=1
+)
+
 echo.
 echo Results: %PASS% passed, %FAIL% failed.
 if %FAIL% gtr 0 exit /b 1

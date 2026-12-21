@@ -13,6 +13,9 @@ fi
 
 cd "$SCRIPT_DIR" || exit
 
+# Tests that build a second program need the compiler they run under.
+export CLX="$COMPILER"
+
 # load / loadfile / dofile require the explicit --dynamic switch.
 # The dedicated tests/test-load.sh and tests/test-load.bat harnesses exercise
 # that path; this script runs the default AOT suite.
@@ -351,6 +354,24 @@ else
     FAIL=$((FAIL + 1))
 fi
 rm -f "$SCRIPT_DIR/struct_odr_compile.log" "$SCRIPT_DIR/struct_odr_output.log"
+
+# C++ error line inside a multiline extern block
+echo ""
+echo "--- extern error line ---"
+if bash "$SCRIPT_DIR/test-extern-error-line.sh"; then
+    PASS=$((PASS + 1))
+else
+    FAIL=$((FAIL + 1))
+fi
+
+# Filtered startup string library opening rules
+echo ""
+echo "--- string library open ---"
+if bash "$SCRIPT_DIR/test-string-open.sh"; then
+    PASS=$((PASS + 1))
+else
+    FAIL=$((FAIL + 1))
+fi
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed."
