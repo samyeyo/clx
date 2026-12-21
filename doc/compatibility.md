@@ -21,6 +21,12 @@ byte, unpatched.
 | Local variables | ✅ |
 | Global variables | ✅ |
 
+## clx extensions
+
+| Feature | Notes |
+| --- | --- |
+| `extern [[...]]` | Inserts raw C++ at file scope and registers its top-level functions; `local extern` binds them as Lua locals. `extern` is a replaceable global function name. See [Inline C++](./extern-cpp.md). |
+
 ## Control flow
 
 | Feature | Status |
@@ -68,12 +74,14 @@ byte, unpatched.
 
 | Feature | Status |
 | --- | --- |
-| `require` | ✅ (file modules need `--dynamic`) |
-| `package.path` | ✅ field; used by `require` file searcher with `--dynamic` |
-| `package.searchers` | ✅ preload always; Lua-file searcher needs `--dynamic` |
+| `require` | ✅ (Lua file modules need `--dynamic`; `--shared` linked libraries do not) |
+| `package.path` | ✅ field; used by the Lua-file searcher with `--dynamic` |
+| `package.cpath` | ✅ field; used by the C searcher and `package.loadlib` |
+| `package.searchers` | ✅ preload and C searcher always; Lua-file searcher needs `--dynamic` |
 | `package.searchpath` | ✅ |
-| Native modules | ✅ |
-| Module linking | ✅ via static linking (`--modules`); no dynamic library loading |
+| `package.loadlib` | ✅ loads a `--shared` library from an explicit path |
+| Native modules | ✅ statically linked with `--modules`, loadable with `--shared` |
+| Module linking | ✅ static linking (`--modules`); loadable modules through `package.cpath` (`--shared`) |
 
 ## Standard libraries
 
@@ -102,6 +110,10 @@ compiled runtime. See [Dynamic Lua](./dynamic-lua.md).
 | `loadfile()` | Requires `--dynamic` |
 | `dofile()` | Requires `--dynamic` |
 | `require` of file modules | Requires `--dynamic`; `package.searchers[2]` loads `package.path` matches through the embedded VM. In plain AOT builds the searcher locates the file but reports that `--dynamic` is required. `package.preload` searchers and statically linked native modules (`--modules`) work everywhere. |
+
+Native binary modules do not need `--dynamic`. Statically linked modules (`--modules`)
+and loadable modules (`--shared`, through `package.cpath`) work in every build
+mode. See [Loadable modules](./modules.md#loadable-modules---shared).
 
 ## The `debug` library
 

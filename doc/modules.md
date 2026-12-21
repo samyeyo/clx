@@ -1,12 +1,15 @@
 # Modules in clx
 
-Modules help you split your Lua project across multiple files. clx supports three
+Modules help you split your Lua project across multiple files. clx supports four
 ways to organize and load them, all used through Lua's familiar `require()`:
 
 - **Lua source modules** — other `.lua` files compiled together with your entry point
 - **Native C++ modules** — precompiled code you link with `--modules`
-- **Native C modules** — existing C code using the standard Lua 5.5 C API, also
+- **Native C/C++ modules** — existing C code using the standard Lua 5.5 C API, the clx C++ API or the C++ high-level layer also
   linked with `--modules`
+- **Loadable modules** — a native library (`.so`, `.dylib`, or `.dll`) that
+  `require` loads at run time, built either from a `.lua` file with `clx --shared`
+  or directly in C/C++ with the clx C++ API or the C++ high-level layer.
 
 ## Lua source modules
 
@@ -39,12 +42,12 @@ into a single native binary, so there's nothing to copy alongside your program.
 
 ## Runtime-loaded Lua modules (`package.path`)
 
-With `--dynamic`, `require()` can also load Lua files **at runtime** through
-`package.path`, using a three-entry searcher chain
-(`package.searchers` = preload → Lua file → C). The C searcher is a stub that always fails
-with "no C loader ... see --modules" — there is no `cpath` loading — and, unlike stock Lua,
-there is no fourth Croot searcher. The file is compiled and
-executed on the embedded Lua 5.5 VM — it is *not* AOT-compiled:
+`require()` walks three searchers: `package.preload` first, then Lua files found
+through `package.path`, then native libraries found through `package.cpath`.
+Unlike stock Lua, there is no fourth Croot searcher.
+
+The Lua-file searcher needs `--dynamic`. It compiles the file and
+executes it on the embedded Lua 5.5 VM — it is *not* AOT-compiled:
 
 ```bash
 clx main.lua --dynamic --output myapp
@@ -66,11 +69,14 @@ Because required files execute on the VM:
 
 Modules compiled into the binary (the previous section) and native C++ modules
 (`--modules`) are found by the preload searcher first, so they always take
-precedence and never touch the VM.
+precedence and never touch the VM. The C searcher is last, so in a `--dynamic`
+build a `.lua` file with the same name wins over a compiled library.
+
+The C searcher needs no `--dynamic`. It loads a library built with `--shared` or using a C/C++ dynamic binary module  in every build mode; see [Loadable modules](#loadable-modules---shared).
 
 In plain AOT builds `package.path`, `package.searchers`, and
 `package.searchpath` still exist — `package.searchpath()` can locate files —
-but `require` of a file module reports that `--dynamic` is required.
+but `require` of a Lua file module reports that `--dynamic` is required.
 
 See [Dynamic Lua](./dynamic-lua.md) for the boundary details.
 
@@ -134,6 +140,19 @@ std module comes back with `--modules`:
 ```bash
 clx main.lua --minimal --modules string,io,math -o main
 ```
+
+Executable builds also choose link-level runtime objects from the features the
+compiled scripts use. Scripts that need full tables, metatables, GC, std
+modules, native modules, or coroutines link the full runtime. The driver links
+these objects before the core archive in every executable mode (`--size`,
+`--fast`, `--debug`, and `--minimal`).
+
+In a normal build, the standard libraries open at startup only when the program
+can reach them. String literals alone do not open the string library. It opens
+for a runtime reference to the `string` global (for example `local m = string`),
+a string method or dynamic field access, metatable inspection, or
+`--modules string`. Direct calls such as `string.upper("abc")` that compile to
+runtime helpers do not open it.
 
 Names matching a std module (`base`, `package`, `string`, `table`, `math`,
 `io`, `os`, `utf8`, `coroutine`, `debug`) always resolve to the runtime's archives next
@@ -271,6 +290,153 @@ clx mylib.lua --object --output mylib   # mylib.o / mylib.obj
 These export a `luaopen_mylib` function that a host C++ program can register and
 call. See the [C++ API](./clx-api.md) for the details.
 
+## Loadable binary modules
+
+A module can also become a loadable library that `require` loads at run time.
+For a Lua module, build it with `--shared`:
+
+```bash
+clx mylib.lua --shared -o mylib.so     # Linux and macOS
+clx mylib.lua --shared -o mylib.dll    # Windows
+```
+
+Without `-o`, the library is named after the input file and gets `.so` on Linux
+and macOS (`.dll` on Windows). On macOS you can also pass `-o mylib.dylib`; add
+`./?.dylib` to `package.cpath` when you do.
+
+The library exports `luaopen_mylib` with C linkage. It is native code, so it
+does not run on the embedded VM and needs no `--dynamic`:
+
+```lua
+local mylib = require("mylib")
+```
+
+`require` finds the file through `package.cpath`. The default is `./?.so` on
+Linux and macOS and `./?.dll` on Windows. The C searcher is
+`package.searchers[3]` and is part of every build, including `--minimal`.
+
+### Building a C/C++ loadable module
+
+You can also build a loadable module directly in C or C++ with the clx C++
+API — no Lua input or `--shared` needed. The library must export the module
+entry point `luaopen_<name>` with C linkage (taking `clx::LState*` and returning
+`clx::LValue`) and the ABI marker `clx_module_abi`. Compile with
+`-DCLX_DYNAMIC_MODULE` and `<clx.h>` defines and exports `clx_module_abi` for
+you:
+
+```cpp
+// mylib.cpp
+#include <clx.h>
+
+extern "C" CLX_API clx::LValue luaopen_mylib(clx::LState* L) {
+    clx::LValue t = L->create_table();
+    clx::LTable* mod = static_cast<clx::LTable*>(t.as_pointer());
+
+    mod->bind(L, "add", [](clx::LState*, const clx::LValue* args, size_t) -> clx::MultiValue {
+        return clx::MultiValue(clx::LValue(args[0].as_number() + args[1].as_number()));
+    });
+
+    return t;
+}
+```
+
+Compile it as a shared library and load it the same way:
+
+```bash
+# Linux
+g++ -shared -fPIC -std=c++20 -DCLX_DYNAMIC_MODULE \
+    -I/path/to/clx/include mylib.cpp -o mylib.so
+
+# macOS
+g++ -dynamiclib -fPIC -std=c++20 -DCLX_DYNAMIC_MODULE \
+    -Wl,-undefined,dynamic_lookup -I/path/to/clx/include mylib.cpp -o mylib.so
+
+# Windows (build a DLL with /DCLX_DYNAMIC_MODULE /DCLX_BUILD_AS_DLL so
+# CLX_API exports the symbols, and link the runtime archive)
+```
+
+On Linux and macOS the runtime symbols (`clx::LState`, `clx::LTable`, …) stay
+undefined in the library and are resolved from the host program at load time.
+The host must therefore be built with runtime support for loadable modules (it
+links the full runtime when it can `require`, `package.loadlib`, or load a
+`--modules` archive).
+
+On Windows the DLL links the runtime library and carries its own copy; define
+`CLX_BUILD_AS_DLL` when compiling so `CLX_API` adds `__declspec(dllexport)`.
+
+`CLX_DYNAMIC_MODULE` can be defined in any translation unit that includes
+`<clx.h>` (the header emits a weak/COMDAT definition, so multi-file modules are
+fine). `luaopen_<name>` must use C linkage (`extern "C"`), since the loader
+looks both symbols up by name with `dlsym` / `GetProcAddress`. Names with dots
+use underscores, exactly like stock Lua: `luaopen_a_b` for `require("a.b")`.
+
+### How the loader finds a module
+
+1. `require "mylib"` tries each `package.cpath` template in order. Dots in the
+   name become directory separators, so `require "a.b"` looks for `a/b.so` with
+   the default path.
+2. The first readable file is loaded. The symbol is `luaopen_` plus the module
+   name with dots replaced by underscores: `require "a.b"` calls
+   `luaopen_a_b`.
+3. The file must also export `clx_module_abi`, a marker that clx adds to every
+   `--shared` module and that hand-built C/C++ modules must define themselves.
+   A stock Lua C module does not have this marker and is rejected with
+   `<path> is not a valid clx shared library`. Link stock C modules with
+   `--modules` instead.
+4. The loader runs with the module name and the library path as arguments.
+   `require` stores a non-`nil` result in `package.loaded`, so a second
+   `require` returns the stored value.
+4. The library stays loaded for the life of the program. It is never closed.
+
+If no file is found, the file is not a valid clx module, or it has no entry
+symbol, `require` raises `module 'mylib' not found:` followed by the paths it
+tried and the reason.
+
+`package.loadlib(path, symbol)` loads one clx loadable module (built with
+`--shared` or in C/C++) from an explicit path and returns its loader function.
+It checks the same `clx_module_abi` marker, so a stock Lua C module is rejected
+with
+`<path> is not a valid clx shared library` and the result `"init"`. It does not
+call the loader and does not touch `package.loaded`:
+
+```lua
+local loader = package.loadlib("./mylib.so", "luaopen_mylib")
+assert(loader, "cannot load mylib")
+local mylib = loader()
+```
+
+On failure `package.loadlib` returns `nil`, a message, and `"open"` (the file
+did not load) or `"init"` (the file loaded but is not a valid clx module or has
+no such symbol).
+
+### Rules and limits
+
+- For a `--shared` Lua module, the module name is the input file's stem.
+  `require "mylib"` needs the file `mylib.so` and the symbol `luaopen_mylib`.
+  A C/C++ module follows the same naming: file `mylib.so`, exports
+  `luaopen_mylib` and `clx_module_abi`.
+- On Linux the library leaves the runtime symbols undefined, and the running
+  program exports them (`-rdynamic`) when the program can load code at run time
+  (it references `require`, `package`, or `loadlib`, links a `--modules`
+  archive, or uses `--dynamic`) or when it builds with `--debug`. On macOS the
+  library resolves them at load time (`-undefined dynamic_lookup`). The program
+  must have the runtime functions the module calls. A program that loads modules
+  through `require` or `package.loadlib` links the full runtime; a `--minimal`
+  build may not have every standard module.
+- On Windows the DLL links the runtime archive, so it carries its own copy.
+- `--shared` builds one `.lua` file as a loadable module. C/C++ loadable
+  modules are built outside the clx driver (see above). `--modules` names user
+  static archives, and those are rejected; std modules come from the program.
+- Build the module with the same clx version as the program. The two share the
+  runtime's data layout.
+- A loadable module can `require` other modules, including other loadable
+  modules. It uses the program's `package.path`, `package.cpath`, and
+  `package.loaded`.
+- A `--dynamic` chunk can `require` a loadable module too. Its `require` falls
+  through to the program's `require`, so it uses the same `package.cpath`.
+- Set `package.cpath` before the first `require` to load from another
+  directory.
+
 ## Combining approaches
 
 You can mix all of these in one build:
@@ -294,6 +460,7 @@ local proc = require("native_processor")  -- native C++ module
 | `--minimal` | Link base + package only; add std modules back with `--modules` |
 | `--static` | Build a static library that exports `luaopen_*` |
 | `--object` | Build an object file that exports `luaopen_*` |
+| `--shared` | Build one `.lua` file as a loadable module that `require` loads at run time |
 
 ## More on the C++ API
 

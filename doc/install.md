@@ -12,7 +12,7 @@ cd clx
 ./build.sh install
 ```
 
-This installs the `clx` compiler to `/usr/local/bin`, the core runtime libraries (`libclx.a`, `libclx_size.a`, `libclx_capi.a`, `libclx_capi_size.a`, `libclx_lua.a`) to `/usr/local/lib`, the per-module std archives (`libclx_<module>.a` / `libclx_<module>_size.a` for base, package, string, table, math, io, os, utf8, coroutine, debug) to `/usr/local/lib/clx/`, and the headers (`clx.h`, `clx_runtime.h`, `clx_simd.h`, plus the Lua 5.5 C API headers `lua.h`, `lauxlib.h`, `lualib.h`) to `/usr/local/include`. Run `./build.sh uninstall` to remove it.
+This installs the `clx` compiler to `/usr/local/bin`, the core runtime libraries, the per-module std modules and the adaptative linked runtime objects to `/usr/local/lib/clx/`, and the headers (`clx.h`, `clx_runtime.h`, `clx_simd.h`, plus the Lua 5.5 C API headers `lua.h`, `lauxlib.h`, `lualib.h`) to `/usr/local/include`. Run `./build.sh uninstall` to remove it.
 
 ### Windows
 
@@ -28,7 +28,7 @@ set CLX_ARCH=avx2 && build.bat
 set CLX_ARCH=avx2 && build.bat install
 ```
 
-This installs the compiler to `%ProgramFiles%\clx\bin`, the libraries (`clx.lib`, `clx_size.lib`, `clx_capi.lib`, `clx_capi_size.lib`, `clx_lua.lib`, plus the per-module `clx_<module>.lib` / `clx_<module>_size.lib` archives in `lib\clx\`) to `%ProgramFiles%\clx\lib`, and the headers to `%ProgramFiles%\clx\include`. Run `build.bat uninstall` to remove it.
+This installs the compiler to `%ProgramFiles%\clx\bin`, the clx libraries, the Lua std modules and adaptative-linked runtime objects in `lib\clx\` to `%ProgramFiles%\clx\lib`, and the headers to `%ProgramFiles%\clx\include`. Run `build.bat uninstall` to remove it.
 
 On either platform, override the install location with `-DCMAKE_INSTALL_PREFIX=<dir>` when invoking `cmake` directly. The `build.sh` / `build.bat` wrappers forward `CLX_*` environment variables but not arbitrary `-D` options.
 
@@ -91,8 +91,8 @@ sudo cp -r clx-linux-x86_64/* /usr/local/
 clx --version
 ```
 
-**Note:** the release archives do **not** currently include the per-module std archives
-(`lib/clx/libclx_*.a`), the C API wrapper (`libclx_capi*.a`), or the Lua 5.5 C API headers
+**Note:** the release archives do **not** currently include the per-module std modules
+, the adaptative linked objects, the C API wrapper or the Lua 5.5 C API headers
 that a full source install provides. An extracted prebuilt can print `--version`/`--help`,
 but compiling a program requires those module archives (clx hard-errors without them).
 Until the packaging catches up, build from source with `./build.sh install` if you need to

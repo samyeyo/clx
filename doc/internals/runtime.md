@@ -8,6 +8,19 @@ You don't need to read this page top to bottom. The first three sections (values
 roots) explain ideas the rest of the docs assume; everything after that is a
 per-module reference.
 
+Executable builds can also select link-level runtime objects from the features the
+compiled scripts use. Object, static, and shared builds always use the full core. See
+[Optimizations §7](./optimizations.md#7-link-time-optimizations).
+
+Standard library startup also depends on the program. A regular executable uses
+`open_bare()` and registers only the base functions and std libraries the generated
+`main()` references; `openlibs()` opens everything for `require`/`package`,
+`--modules`, and `--dynamic`. `--minimal` uses `openlibs_minimal()` with any
+`--modules` libraries. The string library opens for a runtime `string` global,
+string field access, or metatable inspection; string literals alone do not need
+it. See
+[Optimizations §8](./optimizations.md#8-runtime-optimizations).
+
 ## Components
 
 ### 1. Core VM (src/runtime/)
@@ -87,7 +100,7 @@ Generational collector, enabled by default:
 - **Finalizers**: `__gc` metamethod called for objects before collection
 - Uses raw pointer stacks (no per-operation vector bookkeeping) and recycled free lists for tables and closures
 
-Set `CLX_GC_MODE=incremental` to opt back out to the legacy incremental collector. Tune the generations with `CLX_GC_MINOR_KB` and `CLX_GC_MAJOR_KB`.
+Set `CLX_GC_MODE=incremental` to opt back out to the legacy incremental collector. Tune the generations with `CLX_GC_MINOR_KB` and `CLX_GC_MAJOR_KB`. Minor collections never free old objects.
 
 #### GC roots: root frames
 
@@ -214,9 +227,26 @@ Table manipulation:
 
 ### 8. Module Loading
 
-Module loading via `require` is implemented in the package library (package.cpp):
-- `require` with `package.path` support
-- `package.preload` table support
+Module loading via `require` is implemented in the package library (package.cpp).
+`package.searchers` holds three entries:
+
+1. `package.preload` lookup.
+2. Lua files through `package.path`. If a file is found, an AOT build reports
+   that `--dynamic` is required; a `--dynamic` build replaces this entry with a
+   loader that runs the file on the embedded VM (`load_builtin.cpp`).
+3. Compiled libraries through `package.cpath`. This entry is present in every
+   build. `pkg_searcher_c` maps `require "a.b"` to `a/b.so` and
+   `luaopen_a_b`, opens the file with `dlopen` (`RTLD_NOW | RTLD_LOCAL`) or
+   `LoadLibraryA`, and checks the `clx_module_abi` marker that every `--shared`
+   module exports. A library without it is a foreign module and is rejected
+   before its entry point can be called with a clx state. The searcher wraps the
+   entry point in a closure and keeps the library open for the life of the
+   program.
+
+`package.loadlib(path, symbol)` opens one library and returns its loader
+closure; on failure it also reports `"open"` or `"init"`. It checks the same
+`clx_module_abi` marker, so a stock Lua C module is rejected with `"init"`. The
+default `package.cpath` is `./?.so` on POSIX and `./?.dll` on Windows.
 
 ### 9. Closures and Upvalues
 
@@ -316,11 +346,15 @@ clx supports all standard Lua metamethods:
 
 ## Memory Layout
 
-`LTable` is **80 bytes**: the hot array part inline (plus a 2-slot inline buffer for
-tiny arrays), with hash entries, the occupancy bitmap, the inline cache, and the
-metatable moved behind a lazily allocated `LTableExt` pointer. Array-only tables
-never allocate the extension, keeping the hot read path on one cache line; the
-tag/payload arrays and the hash entries/bitmap each share one allocation. Strings
+`LTable` has two sizes. A table created from positional elements only (`{a, b}`) uses a
+**88-byte compact form**: the hot array part (plus a 2-slot inline buffer for tiny arrays)
+and the lazy ext/metatable pointers. It has no inline named-field block. A table created
+with named fields, or created empty, uses the **160-byte form** with three inline named
+string fields. A small record with up to three fields needs no extension. Hash entries, the
+occupancy bitmap, and the inline cache stay behind a lazily allocated `LTableExt` pointer.
+Array-only tables never allocate the extension, keeping the hot read path on one cache line;
+the tag/payload arrays and the hash entries/bitmap each share one allocation. A named field
+written later to a compact table goes to the extension. Strings
 carry a 16-byte header (baked hash + length) in front of the characters. See
 [Optimizations §2](./optimizations.md#2-table-memory-layout) for the rationale and
 the ASCII diagrams.

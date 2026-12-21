@@ -170,6 +170,69 @@ local v = {x = 1, y = 2, z = 3}
 local area = v.x * v.y  -- native int64_t load + multiply, no table access
 ```
 
+### Struct-array promotion (native array of records)
+
+A file-scope local array of record tables can become a native C++ array of structs
+when the whole life of the array is visible (`pass_struct_arrays`,
+`src/optimizer/structs.cpp`). The pass runs after `pass_struct_locals`. The array
+must be one table constructor whose positional items are all calls to one local
+constructor:
+
+```lua
+local function new_body(x, y, z, vx, vy, vz, mass)
+    return { x = x, y = y, z = z, vx = vx, vy = vy, vz = vz, mass = mass }
+end
+
+local bodies = {
+    new_body(1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 10.0),
+    new_body(4.0, 5.0, 6.0, 1.0, 0.0, 0.0, 20.0),
+}
+```
+
+The constructor must return one string-keyed record whose values are its own
+parameters. Its arguments must be side-effect-free numeric expressions, and each
+field must be uniformly integer or float across all items. Every use of the
+array must fit the pattern:
+
+- a direct argument to a local function whose parameter is only fed that array
+  (a parameter may be forwarded through further direct calls);
+- `local b = arr[i]` with a proven-numeric `i`, where `b` is only read or
+  written through literal field names;
+- `#arr`.
+
+Any other use keeps the whole array on the table path. That includes global
+arrays, locals that escape (assignment to a global, a table field, a return
+value, or a capture), reassignment, an element index that is not proven numeric,
+and field names that are not valid C++ identifiers. The fallback is
+all-or-nothing: there is no partial struct array.
+
+The generated C++ declares one static struct array per promoted local (`sarr_1`,
+...), fills it once at the array declaration, and turns `local b = arr[i]` into a
+bounds-checked struct pointer. Field reads and writes then use native C++
+members:
+
+```cpp
+static S_x_d_y_d_z_d_vx_d_vy_d_vz_d_mass_d sarr_1[2];
+...
+sarr_1[0] = S_x_d_y_d_z_d_vx_d_vy_d_vz_d_mass_d{...};
+...
+S_x_d_y_d_z_d_vx_d_vy_d_vz_d_mass_d *l_b = ...;  // bounds-checked &sarr_1[i - 1]
+l_b->x = l_b->x + l_b->vx * l_dt;                // plain double math
+```
+
+The original `LTable` is still allocated and filled, so `#arr` and any use that
+did not lower still see a real table. A promoted array has no such uses, so this
+is a safety net for the rest of codegen. The analysis state holds the arrays in
+`struct_arrays`, the parameter bindings in `struct_array_bindings`, and the
+element locals in `struct_array_elems` (`src/optimizer/analysis_state.h`).
+
+`benchmarks/nbody.lua` is the motivating case: `bodies` and `advance` promote,
+and the per-element `x/y/z/vx/vy/vz` math runs on doubles instead of table
+lookups.
+
+Regression tests: `tests/conformance/struct_array_promote.lua` (promoted path) and
+`struct_array_escape.lua` (escaping local stays a table).
+
 ### Direct table field write (`table_set_direct`)
 
 When the optimizer proves a record field exists (from `numeric_table_fields`), the codegen
@@ -211,11 +274,16 @@ end
 
 ## 2. Table memory layout
 
-### Compact LTable (80 bytes) with lazy LTableExt
+### Two LTable sizes: 88-byte array tables and 160-byte record tables
 
-`LTable` is kept at **80 bytes** by moving hash, inline-cache, and metatable state behind a
-lazily-allocated `LTableExt` pointer. The hot struct holds only the array part and the `ext`
-pointer:
+A table built only from positional elements (`{a, b}`) has no named fields to store. It uses a
+**88-byte compact `LTable`**: header, array pointers, the two small array slots, and the lazy
+ext/metatable pointers. It does not allocate the 72-byte inline field block that it cannot use.
+
+A table built with named fields, or created empty, uses the **160-byte form**. The hot struct
+holds the array part, the metatable, and three inline named string fields. Hash state and the
+inline cache stay behind a lazily-allocated `LTableExt` pointer. A small record with up to three
+named fields needs no extension at all. More fields fall back to the hash path.
 
 ```cpp
 struct LTableExt {
@@ -223,8 +291,7 @@ struct LTableExt {
     size_t hash_size, hash_count, hash_tombs;
     uint64_t *hash_bitmap = nullptr;    // slot-occupancy bitmap for fast scans
     uint32_t hash_version = 0;          // bumped on structural mutation
-    LTableInlineCache *ic = nullptr;    // inline cache (8 entries, lazily allocated)
-    LTable *metatable = nullptr;
+    LTableInlineCache ic[8];            // inline cache, embedded in the ext
     LTable *meta_next = nullptr;        // GC metatable-list link
 };
 
@@ -234,25 +301,45 @@ struct LTable : public LHeader {       // hot array fields sit in cache line 1 a
     size_t array_size, array_cap;
     TValue small_array[2];              // inline buffer for tiny arrays
     ValueType small_array_types[2];
-    LTableExt *ext;                     // null until hash/ic/metatable needed
+    LTableExt *ext;                     // null until extra fields or caches are needed
+    LTable *metatable;
+    // full-size form only: raw storage, constructed only for full tables
+    LTableInlineFieldStore inl_fields;  // three named string fields, no extension needed
 };
 ```
 
 Benefits:
 
-- Tables that stay purely array-part (the common case in numeric workloads) never allocate
-  an `LTableExt` — the hot read path touches a single cache line.
+- A small record such as `{x = 1, y = 2}` stores its fields in `LTable` itself. It allocates no `LTableExt`, so the read path stays in the table object.
+- A table built only from positional elements gets the 88-byte form. 
 - The inline cache is allocated lazily only when string-key or hash accesses start happening.
 - Arena-allocated tables carve their `LTableExt` out of the arena blob (freed with the arena);
   heap tables allocate it on first hash insertion or metatable set.
-- `binarytrees` improved from 0.43s to 0.31s (~27%) with the 80B layout.
+- A constructor with no named fields gets the compact class, an empty `{}` included: the
+  inline field block would otherwise sit unused in tables that only ever hold array slots.
+  A named write on a compact table goes to the extension, and the array block of a recycled
+  compact table is freed when the table is reused empty.
+- Arena tables still use the full 160-byte header and their fixed 8-slot hash block. The
+  compact class applies to the normal heap allocator; arena tables keep their separate layout.
+
+The first three string keys of a full table fill `inl_fields` in slot order. A deleted field stays
+as a tombstone and can be reused. A fourth key falls back to the extension; lookups check the
+inline fields first, then the hash. A compact table that later gets a named field uses the
+extension directly, with no promotion or pointer update. A weak table moves its inline fields
+into the hash when it gets a metatable with `__mode`. Table iteration, GC scanning, and the VM
+copy path skip the inline block on compact tables and read the extension.
 
 ### Inline buffer for small arrays
 
 Arrays of size ≤ 2 use `small_array`/`small_array_types` storage inside `LTable` itself — no
-heap allocation and no accounting overhead for the common small-table case. Buffers retained
-on the table free list are reused (avoids `new[]`/`delete[]` churn) and deallocated only when
-too small for a growth.
+heap allocation and no accounting overhead for the common small-table case. Dynamic writes
+from an empty table also start in this buffer; the third element moves the array to the heap
+at the old eight-slot capacity, so a later sparse key up to index 8 keeps its array placement.
+A sparse write up to index 8 on the two-slot buffer grows the same way, so key placement and
+`next` behavior do not change. An empty creation clears the array pointer and capacity, so a
+recycled table cannot skip `__newindex` with a stale array hint. Buffers retained on the table
+free list are reused (avoids `new[]`/`delete[]` churn) and deallocated only when too small for
+a growth.
 
 ### Co-allocated array block
 
@@ -456,11 +543,12 @@ covers the tricky cases (GC as the only reference holder, capture, shadowing, `g
 
 ### Unrooted locals (`pass_nogc_locals`)
 
-One step further: a local that can only ever hold numbers, booleans, nil, or strings
-needs *no* root at all — the collector only traces tables, threads, functions, and
-userdata, and strings are never collected. The optimizer proves this per local (every
-assignment reaching it must be "clean": literals, comparisons, arithmetic on clean
-operands, numeric reads…; constructors, closures, globals, and captured variables
+One step further: a local that can only ever hold numbers, booleans, or nil
+needs *no* root at all — the collector traces tables, threads, functions, userdata,
+and interned strings, so string values (literals, concatenations, length operations)
+are excluded. The optimizer proves this per local (every assignment reaching it must
+be "clean": literals, comparisons, arithmetic on clean operands, numeric reads…;
+constructors, closures, globals, string operations, and captured variables
 disqualify). Exempt locals emit no `_fr.push` whatsoever. The speedup today is small
 (pushes were already cheap), but frames get smaller and the analysis unlocks bigger
 per-call rooting cuts later.
@@ -601,11 +689,66 @@ reason hello-world binaries stay small.
 
 ## 7. Link-Time optimizations
 
-`--fast` turns on LTO (`-flto=auto` outside Windows), letting the C++ compiler inline
-and prune *across* translation units. `--size` (the default) skips LTO for faster
-builds. Your own flags are appended after clx's, so the last `-O` wins.
+Both `--fast` and `--size` turn on LTO (`-flto=auto`) on GCC/Clang outside Windows,
+letting the C++ compiler inline and prune *across* translation units. `--debug` does
+not use LTO. Your own flags are appended after clx's, so the last `-O` wins.
+
+### Adaptive runtime linking
+
+Every executable build selects link-level runtime components from all input
+scripts. Clx links the selected objects before the core archive, so the
+linker resolves their symbols first:
+
+- `libclx_link_tables*.o` + `libclx_link_gc*.o` (paired; `clx_link_*.obj` on
+  Windows) replace the full table and collector code. The table component
+  supports only string keys on the global environment: no array part, shapes,
+  metatables, weak tables, finalizers, or table arithmetic. The GC component
+  provides no-op collector hooks, barriers, and root-stack growth. The pair is
+  selected only when every script passes the simple-AST test (no table
+  constructor or access, generic `for`, vararg, `extern`, `#`, `..`, or
+  non-type intrinsic call) and no referenced global needs full tables or GC
+  (`require`, `package`, `collectgarbage`, `setmetatable`, `getmetatable`, raw
+  table functions, protected calls, iterators, loaders, environment helpers,
+  `arg`, or any std library global). It also requires no std module archives,
+  no precompiled modules, and no `--dynamic`.
+- `libclx_link_threads*.o` (`clx_link_threads*.obj`) replaces `LThread` fiber
+  setup and coroutine context switches with a main-thread object. It is selected
+  when the script does not reference `coroutine`, no `coroutine` std module is
+  linked, and no precompiled modules, `--dynamic`, or non-minimal full-open
+  startup (`require`/`package` or dynamic environment use) need the full thread
+  code.
+
+Object, static, and shared builds do not use these components.
+
+On Linux the driver adds `-rdynamic` only when the program can load code at run
+time (it references `require`, `package`, or `loadlib`, links a `--modules`
+archive, or uses `--dynamic`) or when it builds with `--debug`.
 
 ## 8. Runtime optimizations
+
+### On-demand standard library startup
+
+For an ordinary (non-`--minimal`) executable that does not need the full open
+(`require`/`package` referenced, `--modules`, `--dynamic`, or a dynamic
+environment), the generated `main()` calls `open_bare()`, registers only the
+referenced base functions, and opens each standard library only when a
+referenced global can reach it.
+
+The string library opens when:
+
+- the program references `string`, `getmetatable`, `debug`, `_G`, `_ENV`,
+  `getfenv`, `setfenv`, `load`, `loadstring`, `loadfile`, or `dofile`;
+- a field read or write on a value that is not a known table uses a string key
+  that exists in the string builtin registry (`clx::builtin_lookup("string", key)`)
+  or a dynamic key (a non-literal key such as a variable); receiver checks skip
+  table constructors, table-typed locals, std module globals (`base` excluded),
+  and `arg`; or
+- `--modules string` is passed.
+
+String literals alone do not open the string library. Direct builtin calls such
+as `string.upper("abc")` are lowered to direct runtime helpers and do not open
+it either. `tests/test-string-open.sh` checks the generated `main()` for these
+cases.
 
 ### Per-function arena allocation (escape analysis)
 
@@ -671,9 +814,9 @@ so ordering and stock semantics are preserved; `CLX_IO_NOBUF=1` turns batching o
 ## Optimization levels
 
 Three profiles, picked with a flag. The tables below are the exact compiler flags for
-reference — you don't need to memorize them, just know `--size` builds small and fast
-to compile, `--fast` builds fully optimized binaries, and `--debug` keeps symbols and
-turns optimization off.
+reference — you don't need to memorize them, just know `--size` builds small binaries,
+`--fast` builds fully optimized binaries, and `--debug` keeps symbols and turns
+optimization off.
 
 The default link mode is `--size` (optimize for size). `--fast` opts into the speed profile;
 `--debug` forces the debug profile.
@@ -686,14 +829,16 @@ The default link mode is `--size` (optimize for size). `--fast` opts into the sp
 - DCE disabled
 
 ### Size mode (default, `--size`)
-- gcc/clang: `-O1 -foptimize-sibling-calls -fno-inline-functions -fvisibility=hidden`
-- MSVC: `/O1 /Ob0 /GL /GR- /MD /EHsc /GS- /fp:fast /Gw /Gy /utf-8`
+- gcc (non-Windows): `-O1 -foptimize-sibling-calls -fno-inline-functions -fvisibility=hidden -flto=auto`
+- clang (non-Windows): `-Os -fno-inline-functions -fvisibility=hidden -flto=auto`
+- gcc/clang (Windows): the same flags without `-flto=auto`
+- MSVC: `/O1 /Ob0 /GL /GR- /MD /EHsc /GS- /fp:precise /Gw /Gy /utf-8`
 - Dead code elimination, binary stripped
 
 ### Speed mode (`--fast`)
 - gcc/clang (non-Windows): `-O3 -flto=auto -fvisibility=hidden`
 - gcc/clang (Windows): `-O3 -fvisibility=hidden` (no LTO)
-- MSVC: `/O2 /Ot /GL /GR- /MD /EHsc /GS- /fp:fast /Gw /Gy /utf-8`
+- MSVC: `/O2 /Ot /GL /GR- /MD /EHsc /GS- /fp:precise /Gw /Gy /utf-8`
 - Dead code elimination, binary stripped
 
 The baked architecture flag (`sse2`/`avx`/`avx2`/`native` on x86, `native`/`generic` on ARM)

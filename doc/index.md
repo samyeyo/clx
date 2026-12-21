@@ -8,7 +8,7 @@ extending clx, the Lua to native compiler.
 - **[Installation](./install.md)** - Build from source, pre-built binaries, and `CLX_ARCH` target selection
 - **[Getting Started](./getting-started.md)** - Your first program and a tour of the language
 - **[CLI Reference](./cli.md)** - All the command-line options
-- **[Lua modules](./modules.md)** - Splitting your project across files, plus native C++ modules
+- **[Lua modules](./modules.md)** - Splitting your project across files, plus native and loadable binary modules
 - **[Dynamic Lua](./dynamic-lua.md)** - Loading and running Lua at runtime with `--dynamic`
 - **[Lua 5.5 compatibility](./compatibility.md)** - What's supported and what isn't
 - **[Speed Tips](./speedtips.md)** - How to structure Lua so clx's optimizer keeps everything native
@@ -19,6 +19,7 @@ extending clx, the Lua to native compiler.
 - **[High Level Object Oriented C++ API](./hl-api.md)** - The value-semantic `clx.hpp` layer for native C++ code
 - **[C++ API](./clx-api.md)** - The low-level `clx.h` layer: write native C++ modules
 - **[Lua C API](./luacapi.md)** - Use the standard Lua 5.5 C API from C/C++ modules
+- **[Inline C++](./extern-cpp.md)** - Insert raw C++ into the generated program with `extern`
 - **[Migration Guide](./migration-guide.md)** - Port existing Lua C modules to the clx C++ API
 
 ## Internals

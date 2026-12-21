@@ -184,7 +184,7 @@ see [Lua 5.5 compatibility](./compatibility.md#the-debug-library)).
 | Function | Behaviour |
 |---|---|
 | `lua_checkstack` | always returns `1`; depth is bounded by the C stack rather than a slot budget, and clx raises stock's `"stack overflow"` before the C stack is exhausted |
-| `luaL_openselectedlibs` | no-op, which makes the `luaL_openlibs(L)` macro a no-op. Libraries are opened by the runtime at startup; `--minimal` opens only base + package, and the C API cannot bring the rest back |
+| `luaL_openselectedlibs` | no-op, which makes the `luaL_openlibs(L)` macro a no-op. Libraries are opened by the runtime at startup: a regular build opens only the base functions and standard libraries the program can reach, and `--minimal` opens only base + package. The C API cannot bring missing libraries back |
 | `luaL_register` | not present — removed from Lua in 5.2 |
 
 ## Coroutines
@@ -347,7 +347,7 @@ while the value stays on the stack" guarantee holds.
 | `lua_newuserdatauv(L, sz, nuvalue)` | `nuvalue` is ignored — there is no upper bound on user values. `n <= 0` (or a non-userdata index) makes `lua_getiuservalue` return `LUA_TNONE` / `lua_setiuservalue` return `0`; any `n > 0` succeeds with the stored (or nil) value |
 | `lua_pushexternalstring(L, s, len, falloc, ud)` | clx copies the bytes into its own arena and calls `falloc(ud, s, len+1, 0)` **immediately**, so your buffer must be freeable right away and must not be reused |
 | `luaL_testudata(L, idx, "FILE*")` | returns a pointer to a **single shared scratch slot** in the state, overwritten by the next such call. Copy the `FILE*` out before calling it again |
-| `luaL_openlibs` | no-op; libraries are opened by the runtime. With `--minimal` only base + package are open (string/table/math/io/os/utf8/coroutine are absent), and the C API cannot bring them back |
+| `luaL_openlibs` | no-op; libraries are opened by the runtime. A regular build opens only the base functions and standard libraries the program references; with `--minimal` only base + package are open (string/table/math/io/os/utf8/coroutine/debug are absent), and the C API cannot bring them back |
 | Warnings | `lua_setwarnf`/`lua_warning` work for C-to-C calls, but clx's own runtime warnings do not route through them |
 | Module initialisation | openers run at program startup, before the entry chunk, and all of them run regardless of whether anything calls `require` |
 | `lua_getextraspace` | backed by real reserved bytes in front of every `lua_State`, so the macro behaves as in stock |

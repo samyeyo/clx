@@ -1231,6 +1231,9 @@
             <button class="nav-item" data-section="doc-luacapi" role="tab">
                 <span class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg></span> Lua C API
             </button>
+            <button class="nav-item" data-section="doc-extern" role="tab">
+                <span class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg></span> Inline C++
+            </button>
             <button class="nav-item" data-section="doc-compatibility" role="tab">
                 <span class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg></span> Compatibility
             </button>
@@ -1355,7 +1358,7 @@
 <span class="prompt">$</span> cd clx
 <span class="prompt">$</span> ./build.sh install</div>
                     </div>
-                    <p>This installs the <span class="inline-code">clx</span> compiler to <span class="inline-code">/usr/local/bin</span>, the core runtime libraries (<span class="inline-code">libclx.a</span>, <span class="inline-code">libclx_size.a</span>, <span class="inline-code">libclx_capi.a</span>, <span class="inline-code">libclx_capi_size.a</span>, <span class="inline-code">libclx_lua.a</span>) to <span class="inline-code">/usr/local/lib</span>, the per-module std archives (<span class="inline-code">libclx_&lt;module&gt;.a</span> / <span class="inline-code">libclx_&lt;module&gt>_size.a</span> for base, package, string, table, math, io, os, utf8, coroutine, debug) to <span class="inline-code">/usr/local/lib/clx/</span>, and the headers (<span class="inline-code">clx.h</span>, <span class="inline-code">clx_runtime.h</span>, <span class="inline-code">clx_simd.h</span>, plus the Lua 5.5 C API headers <span class="inline-code">lua.h</span>, <span class="inline-code">lauxlib.h</span>, <span class="inline-code">lualib.h</span>) to <span class="inline-code">/usr/local/include</span>. Run <span class="inline-code">./build.sh uninstall</span> to remove it.</p>
+                    <p>This installs the <span class="inline-code">clx</span> compiler to <span class="inline-code">/usr/local/bin</span>, the core runtime libraries to <span class="inline-code">/usr/local/lib</span>, the per-module std Lua modules and the adaptative-linked runtime objects to <span class="inline-code">/usr/local/lib/clx/</span>, and the headers (<span class="inline-code">clx.h</span>, <span class="inline-code">clx_runtime.h</span>, <span class="inline-code">clx_simd.h</span>, plus the Lua 5.5 C API headers <span class="inline-code">lua.h</span>, <span class="inline-code">lauxlib.h</span>, <span class="inline-code">lualib.h</span>) to <span class="inline-code">/usr/local/include</span>. Run <span class="inline-code">./build.sh uninstall</span> to remove it.</p>
 
                     <h4>Windows</h4>
                     <div class="code-block">
@@ -1364,7 +1367,7 @@
 <span class="prompt">&gt;</span> cd clx
 <span class="prompt">&gt;</span> build.bat install</div>
                     </div>
-                    <p>This installs the compiler to <span class="inline-code">%ProgramFiles%\clx\bin</span>, the libraries (<span class="inline-code">clx.lib</span>, <span class="inline-code">clx_size.lib</span>, <span class="inline-code">clx_capi.lib</span>, <span class="inline-code">clx_capi_size.lib</span>, <span class="inline-code">clx_lua.lib</span>, plus the per-module <span class="inline-code">clx_&lt;module&gt;.lib</span> / <span class="inline-code">clx_&lt;module&gt>_size.lib</span> archives in <span class="inline-code">lib\clx\</span>) to <span class="inline-code">%ProgramFiles%\clx\lib</span>, and the headers to <span class="inline-code">%ProgramFiles%\clx\include</span>. Run <span class="inline-code">build.bat uninstall</span> to remove it.</p>
+                    <p>This installs the compiler to <span class="inline-code">%ProgramFiles%\clx\bin</span>, the libraries (<span class="inline-code">clx.lib</span>, <span class="inline-code">clx_size.lib</span>, <span class="inline-code">clx_capi.lib</span>, <span class="inline-code">clx_capi_size.lib</span>, <span class="inline-code">clx_lua.lib</span>, plus the per-module <span class="inline-code">clx_&lt;module&gt;.lib</span> / <span class="inline-code">clx_&lt;module&gt;_size.lib</span> archives and link-selected <span class="inline-code">clx_link_&lt;name&gt;.obj</span> / <span class="inline-code">clx_link_&lt;name&gt;_size.obj</span> objects in <span class="inline-code">lib\clx\</span>) to <span class="inline-code">%ProgramFiles%\clx\lib</span>, and the headers to <span class="inline-code">%ProgramFiles%\clx\include</span>. Run <span class="inline-code">build.bat uninstall</span> to remove it.</p>
 
                     <p>On either platform, override the install location with <span class="inline-code">-DCMAKE_INSTALL_PREFIX=&lt;dir&gt;</span> when invoking <span class="inline-code">cmake</span> directly. The <span class="inline-code">build.sh</span> / <span class="inline-code">build.bat</span> wrappers forward <span class="inline-code">CLX_*</span> environment variables but not arbitrary <span class="inline-code">-D</span> options.</p>
                 </div>
@@ -1563,7 +1566,7 @@ print("Fibonacci(20) = " .. fib(20))</div>
                 </div>
                 <div class="doc-section">
                     <h3>Language Features</h3>
-                    <p>clx supports most Lua 5.5 features including variables, control flow, functions, tables, metatables, coroutines, standard libraries, and bitwise operations. <span class="inline-code">load()</span>, <span class="inline-code">loadfile()</span>, and <span class="inline-code">dofile()</span> are registered only for programs compiled with <span class="inline-code">--dynamic</span>; they execute source in the embedded Lua VM and are absent from ordinary AOT and <span class="inline-code">--minimal</span> builds. <span class="inline-code">require()</span> of Lua file modules through <span class="inline-code">package.path</span> also requires <span class="inline-code">--dynamic</span>: those files are compiled and executed on the embedded VM rather than AOT-compiled. Under <span class="inline-code">--dynamic</span>, <span class="inline-code">string.dump()</span> of a loaded chunk returns stock-format bytecode that <span class="inline-code">load()</span> reads back; dumping a compiled or C function returns a callable snapshot in every build mode. The <span class="inline-code">debug</span> library is a normal global like the other standard libraries: its compiled-code entries that need frame or line tables raise, and a <span class="inline-code">--dynamic</span> chunk reaches the embedded VM's complete copy with <span class="inline-code">require "debug"</span>.</p>
+                    <p>clx supports most Lua 5.5 features including variables, control flow, functions, tables, metatables, coroutines, standard libraries, and bitwise operations. <span class="inline-code">load()</span>, <span class="inline-code">loadfile()</span>, and <span class="inline-code">dofile()</span> are registered only for programs compiled with <span class="inline-code">--dynamic</span>; they execute source in the embedded Lua VM and are absent from ordinary AOT and <span class="inline-code">--minimal</span> builds. <span class="inline-code">require()</span> of Lua file modules through <span class="inline-code">package.path</span> also requires <span class="inline-code">--dynamic</span>: those files are compiled and executed on the embedded VM rather than AOT-compiled. A native loadable binary module (built with <span class="inline-code">--shared</span> or directly in C/C++) loads through <span class="inline-code">package.cpath</span> in every build. Under <span class="inline-code">--dynamic</span>, <span class="inline-code">string.dump()</span> of a loaded chunk returns stock-format bytecode that <span class="inline-code">load()</span> reads back; dumping a compiled or C function returns a callable snapshot in every build mode. The <span class="inline-code">debug</span> library is a normal global like the other standard libraries: its compiled-code entries that need frame or line tables raise, and a <span class="inline-code">--dynamic</span> chunk reaches the embedded VM's complete copy with <span class="inline-code">require "debug"</span>.</p>
                     <h4>Variables and Types</h4>
                     <div class="code-block">
                         <div class="code-header"><span class="lang">lua</span></div>
@@ -1846,13 +1849,13 @@ end
 <span class="kw">local</span> greet = <span class="fn">require</span>(<span class="str">"greet"</span>)     -- ./lib/greet.lua, executed on the embedded VM
 <span class="fn">print</span>(greet.hello(<span class="str">"world"</span>))</div>
                     </div>
-                    <p>Modules bundled at compile time or registered in <span class="inline-code">package.preload</span> are found by the preload searcher first and never touch the VM. In plain AOT builds the file searcher locates the file but reports that <span class="inline-code">--dynamic</span> is required.</p>
+                    <p>Modules bundled at compile time or registered in <span class="inline-code">package.preload</span> are found first, so they always take precedence and never touch the VM. The C searcher (<span class="inline-code">package.searchers[3]</span>) is separate: it loads compiled libraries from <span class="inline-code">package.cpath</span> in every build mode, so <span class="inline-code">--shared</span> modules do not need <span class="inline-code">--dynamic</span> (see <a href="#doc-modules">Loadable Modules</a>). Because the C searcher runs after the Lua-file searcher, in a <span class="inline-code">--dynamic</span> build a <span class="inline-code">.lua</span> file with the same name wins over a compiled library. In plain AOT builds the file searcher locates the file but reports that <span class="inline-code">--dynamic</span> is required.</p>
                 </div>
                 <div class="doc-section">
                     <h3>Things to keep in mind</h3>
                     <ul>
                         <li><strong>Your compiled code is usually faster.</strong> Dynamic calls cross between the two environments with some overhead, so keep performance-critical loops out of loaded code.</li>
-                        <li><strong>Loaded code keeps its own libraries.</strong> A chunk runs on the embedded VM's <span class="inline-code">string</span>, <span class="inline-code">math</span>, <span class="inline-code">table</span> and friends, so a compiled module isn't automatically visible through <span class="inline-code">require</span>. Inside a chunk, <span class="inline-code">require</span> checks the VM's own <span class="inline-code">package.loaded</span> first and then falls through to clx's, which shares <span class="inline-code">package.path</span> and <span class="inline-code">package.loaded</span> with your program.</li>
+                        <li><strong>Loaded code keeps its own libraries.</strong> A chunk runs on the embedded VM's <span class="inline-code">string</span>, <span class="inline-code">math</span>, <span class="inline-code">table</span> and friends, so a compiled module isn't automatically visible through <span class="inline-code">require</span>. Bundled modules, anything in <span class="inline-code">package.preload</span>, and loadable modules from <span class="inline-code">package.cpath</span> do resolve. Inside a chunk, <span class="inline-code">require</span> checks the VM's own <span class="inline-code">package.loaded</span> first and then falls through to clx's, which shares <span class="inline-code">package.path</span>, <span class="inline-code">package.cpath</span>, and <span class="inline-code">package.loaded</span> with your program.</li>
                         <li><strong>The globals tables are bridged.</strong> A chunk's <span class="inline-code">_ENV</span> is the VM's own globals table; a name missing there is looked up in your compiled globals, and a global the chunk sets is mirrored back.</li>
                         <li><strong>Bridged values get a stable proxy.</strong> Reading a compiled table or function from a chunk returns the same proxy each time, so identity and <span class="inline-code">tostring</span> agree inside the chunk. Values travelling back are converted again, so don't compare a returned value with one you still hold.</li>
                         <li><strong>Coroutines stay on one side.</strong> Keep create/resume/yield inside either the compiled code or the loaded chunk, not across the boundary.</li>
@@ -1900,6 +1903,7 @@ end
                         <div class="code-body"><span class="flag">--executable</span>    Compile to executable (default)
 <span class="flag">--object</span>        Compile to object file (.o/.obj)
 <span class="flag">--static</span>        Compile to static module (.a/.lib)
+<span class="flag">--shared</span>        Compile one .lua file to a loadable module (.so/.dylib/.dll)
 </div>
                     </div>
                 </div>
@@ -1936,15 +1940,32 @@ end
                         <div class="code-body"><span class="flag">--size</span>  (default)  Smallest possible binary — best for scripts and installers
 <span class="flag">--fast</span>              Fastest execution — best for heavy math or computation</div>
                     </div>
-                    <p>For most ordinary programs the difference is small. Pick <span class="inline-code">--fast</span> when your program is dominated by computation, and <span class="inline-code">--size</span> when binary size matters more.</p>
+                    <p>For most ordinary programs the difference is small. Pick <span class="inline-code">--fast</span> when your program is dominated by computation, and <span class="inline-code">--size</span> when binary size matters more. Both use LTO (<span class="inline-code">-flto=auto</span>) on GCC/Clang outside Windows; <span class="inline-code">--debug</span> does not.</p>
                     <p>If you pass your own compiler options (for example <span class="inline-code">-O2</span> or <span class="inline-code">-march=native</span>), they are appended <em>after</em> clx's default flags: a user <span class="inline-code">-O</span> flag wins for the optimization level (it comes last), while the other defaults (inlining policy, visibility, DCE, strip) remain. The only default a user flag suppresses is the baked <span class="inline-code">CLX_ARCH</span> flag, when you supply your own <span class="inline-code">-march=</span>/<span class="inline-code">-mcpu=</span>/<span class="inline-code">-msse*</span>/<span class="inline-code">-mavx*</span>/<span class="inline-code">/arch:</span> flag.</p>
+                </div>
+                <div class="doc-section">
+                    <h3>Adaptive runtime linking</h3>
+                    <p>Executable builds choose link-level runtime components from the Lua sources. The choice is automatic in every executable build, including <span class="inline-code">--size</span>, <span class="inline-code">--fast</span>, <span class="inline-code">--debug</span>, and <span class="inline-code">--minimal</span>. Object, static, and shared builds do not use these objects.</p>
+                    <p>In a normal build, standard libraries also open on demand. The runtime registers only the base functions and libraries the program can reach. For example, string literals alone do not open the string library. It opens when the script uses the <span class="inline-code">string</span> global, a string method or dynamic field access, metatable inspection, or <span class="inline-code">--modules string</span>.</p>
+                </div>
+                <div class="doc-section">
+                    <h3>Incremental builds</h3>
+                    <p>clx keeps successful build artifacts in a cache. A rebuild reuses them when the inputs did not change.</p>
+                    <ul>
+                        <li>Each input Lua file becomes its own object file in the cache. When one file changes, only that file's object is rebuilt; the other modules are reused and the program is linked again.</li>
+                        <li>When nothing changed at all, clx copies the last executable and returns at once, before parsing any Lua.</li>
+                        <li>The cache key covers the source text of every input, the clx options, the version, and the runtime headers and libraries. A different key means a full build.</li>
+                        <li><span class="inline-code">--cpp</span>, <span class="inline-code">--object</span>, <span class="inline-code">--static</span> and <span class="inline-code">--shared</span> builds do not use the cache.</li>
+                        <li>The cache never changes the result: a reused artifact is the exact output of the same inputs.</li>
+                    </ul>
+                    <p>The first build is unchanged in speed. Later builds of the same sources are faster.</p>
                 </div>
                 <div class="doc-section">
                     <h3>Platform-Specific</h3>
                     <p>The C++ compiler is fixed when clx is built (the same compiler that built clx compiles your Lua scripts), which keeps toolchains consistent.</p>
                     <ul>
-                        <li><strong>Linux/macOS</strong> produce an executable with no extension, an object as <span class="inline-code">.o</span>, and a static library as <span class="inline-code">.a</span>.</li>
-                        <li><strong>Windows</strong> produces <span class="inline-code">.exe</span>, <span class="inline-code">.obj</span>, and <span class="inline-code">.lib</span>.</li>
+                        <li><strong>Linux/macOS</strong> produce an executable with no extension, an object as <span class="inline-code">.o</span>, a static library as <span class="inline-code">.a</span>, and a loadable module as <span class="inline-code">.so</span> (<span class="inline-code">.dylib</span> if you name it so).</li>
+                        <li><strong>Windows</strong> produces <span class="inline-code">.exe</span>, <span class="inline-code">.obj</span>, <span class="inline-code">.lib</span>, and <span class="inline-code">.dll</span>.</li>
                     </ul>
                 </div>
                 <div class="doc-section">
@@ -1985,6 +2006,13 @@ end
                         <div class="code-body"><span class="prompt">$</span> clx script.lua --object
 <span class="prompt">$</span> clx script.lua --static</div>
                     </div>
+
+                    <p><strong>Build a loadable module</strong> that <span class="inline-code">require</span> finds through <span class="inline-code">package.cpath</span> at run time (no <span class="inline-code">--dynamic</span> needed):</p>
+                    <div class="code-block">
+                        <div class="code-body"><span class="prompt">$</span> clx mylib.lua --shared -o mylib.so
+<span class="comment"># On Windows, use -o mylib.dll</span></div>
+                    </div>
+                    <p>The program needs no <span class="inline-code">--dynamic</span>: it finds the library through <span class="inline-code">package.cpath</span> (<span class="inline-code">./?.so</span> on Linux and macOS, <span class="inline-code">./?.dll</span> on Windows) and calls its <span class="inline-code">luaopen_mylib</span> entry point. See <a href="#doc-modules">Loadable Modules</a>.</p>
                 </div>
                 <div class="doc-section">
                     <h3>Environment Variables</h3>
@@ -1992,6 +2020,8 @@ end
                     <div class="code-block">
                         <div class="code-body"><span class="flag">CLX_CXX</span>         C++ compiler used to build your programs (falls back to the compiler that built clx). The executable name picks the flag style: <span class="inline-code">cl</span> and <span class="inline-code">clang-cl</span> get MSVC-style flags, anything else gets GCC-style flags.
 <span class="flag">CLX_ARCH</span>        Target CPU baked into clx's runtime libs and injected into every program clx compiles (including <span class="inline-code">--debug</span>): <span class="inline-code">sse2</span>, <span class="inline-code">avx</span>, <span class="inline-code">avx2</span>, <span class="inline-code">native</span> on x86; <span class="inline-code">native</span>, <span class="inline-code">generic</span> on ARM. Opting into AVX2 or newer enables faster SIMD paths in the runtime. An explicit user <span class="inline-code">-march=</span>/<span class="inline-code">-mcpu=</span> flag takes precedence and the baked default is not added.
+<span class="flag">CLX_CACHE_DIR</span>   Where built artifacts are cached. Default: <span class="inline-code">$XDG_CACHE_HOME/clx</span>, or <span class="inline-code">~/.cache/clx</span> on Linux and macOS; <span class="inline-code">%LOCALAPPDATA%\clx\cache</span> on Windows.
+<span class="flag">CLX_NO_CACHE</span>    Set to <span class="inline-code">1</span> to disable the build cache and always compile.
 <span class="flag">CLX_GC_MODE</span>     Collector for compiled programs: <span class="inline-code">generational</span> (default) or <span class="inline-code">incremental</span> (the legacy collector).
 <span class="flag">CLX_GC_MINOR_KB</span> Pins the minor-collection threshold in kilobytes. Without it the threshold is adaptive: starts at 256 KB and re-paces each minor, capped at 8192 KB. Lower values collect young garbage sooner.
 <span class="flag">CLX_GC_MAJOR_KB</span> Old-generation budget in kilobytes that triggers a full collection (default 32768).
@@ -2028,7 +2058,7 @@ end
                 </h2>
 
                 <div class="doc-section">
-                    <p>clx supports three ways to organize and load modules: Lua source modules compiled alongside your entry point (static preload), statically linked native modules — C++ or C — with <span class="inline-code">--modules</span>, and — with <span class="inline-code">--dynamic</span> — Lua files loaded at runtime through <span class="inline-code">package.path</span>, which execute on the embedded Lua 5.5 VM. All three are consumed via Lua's <span class="inline-code">require()</span>.</p>
+                    <p>clx supports four ways to organize and load modules: Lua source modules compiled alongside your entry point (static preload), statically linked native modules — C++ or C — with <span class="inline-code">--modules</span>, native loadable modules (built from Lua with <span class="inline-code">--shared</span> or directly in C/C++ with the clx C++ API) and found through <span class="inline-code">package.cpath</span>, and — with <span class="inline-code">--dynamic</span> — Lua files loaded at runtime through <span class="inline-code">package.path</span>, which execute on the embedded Lua 5.5 VM. All four are consumed via Lua's <span class="inline-code">require()</span>.</p>
                     <p>A native module is either a <strong>C++ module</strong> built against the clx C++ API, or a <strong>C module</strong> built against the standard Lua 5.5 C API (<span class="inline-code">lua.h</span>, <span class="inline-code">lauxlib.h</span>, <span class="inline-code">lualib.h</span>). clx classifies each archive by scanning its symbols, so both kinds link with the same <span class="inline-code">--modules</span> argument.</p>
                 </div>
 
@@ -2070,7 +2100,7 @@ utils.help()</div>
 
                 <div class="doc-section">
                     <h4>Linking</h4>
-                    <p>All builds link statically against <span class="inline-code">libclx.a</span> (<span class="inline-code">libclx_size.a</span> with <span class="inline-code">--size</span>, the default). No shared library is needed at runtime.</p>
+                    <p>All builds link statically against <span class="inline-code">libclx.a</span> (<span class="inline-code">libclx_size.a</span> with <span class="inline-code">--size</span>, the default). Executable builds can also link the small link-selected objects before the core archive (see <a href="#doc-modules">Standard library modules</a>). No shared library is needed at runtime, unless you build a loadable module (with <span class="inline-code">--shared</span> or in C/C++).</p>
                 </div>
                 <div class="doc-section">
                     <h4>Module convention</h4>
@@ -2089,7 +2119,7 @@ utils.help()</div>
 
                 <div class="doc-section">
                     <h3>Runtime-Loaded Lua Modules (package.path)</h3>
-                    <p>With <span class="inline-code">--dynamic</span>, <span class="inline-code">require()</span> can also load Lua files at runtime through <span class="inline-code">package.path</span>, using a three-entry searcher chain (<span class="inline-code">package.searchers</span> = preload → Lua file → C). The C searcher is a stub that always fails with "no C loader … see --modules" — there is no <span class="inline-code">cpath</span> loading — and, unlike stock Lua, there is no fourth Croot searcher. Required files are compiled and executed on the embedded Lua 5.5 VM — they are not AOT-compiled, so keep hot loops in your bundled modules:</p>
+                    <p><span class="inline-code">require()</span> walks three searchers: <span class="inline-code">package.preload</span> first, then Lua files found through <span class="inline-code">package.path</span>, then native libraries found through <span class="inline-code">package.cpath</span>. Unlike stock Lua, there is no fourth Croot searcher. The Lua-file searcher needs <span class="inline-code">--dynamic</span>: it compiles the file and runs it on the embedded Lua 5.5 VM, so it is not AOT-compiled. Keep hot loops in your bundled modules:</p>
                     <div class="code-block">
                         <div class="code-header"><span class="lang">sh</span><span>Build</span></div>
                         <div class="code-body"><span class="prompt">$</span> clx main.lua --dynamic --output myapp</div>
@@ -2100,10 +2130,73 @@ utils.help()</div>
 <span class="kw">local</span> greet = <span class="fn">require</span>(<span class="str">"greet"</span>)   -- ./lib/greet.lua, runs on the embedded VM
 <span class="kw">local</span> util = <span class="fn">require</span>(<span class="str">"util"</span>)      -- ./lib/util/init.lua</div>
                     </div>
-                    <p>In plain AOT builds, <span class="inline-code">package.path</span>, <span class="inline-code">package.searchers</span>, and <span class="inline-code">package.searchpath</span> exist, but <span class="inline-code">require</span> of a file module reports that <span class="inline-code">--dynamic</span> is required. See <a href="#doc-dynamic-lua">Dynamic execution</a>.</p>
+                    <p>Modules compiled into the binary and native modules linked with <span class="inline-code">--modules</span> are found by the preload searcher first, so they always take precedence and never touch the VM. The C searcher is last, so in a <span class="inline-code">--dynamic</span> build a <span class="inline-code">.lua</span> file with the same name wins over a compiled library.</p>
+                    <p>The C searcher needs no <span class="inline-code">--dynamic</span>. It loads a library built with <span class="inline-code">--shared</span> or a C/C++ dynamic binary module in every build mode; see the next section.</p>
+                    <p>In plain AOT builds, <span class="inline-code">package.path</span>, <span class="inline-code">package.searchers</span>, and <span class="inline-code">package.searchpath</span> exist, but <span class="inline-code">require</span> of a Lua file module reports that <span class="inline-code">--dynamic</span> is required. See also <a href="#doc-dynamic-lua">Dynamic execution</a>.</p>
                 </div>
 
+                <div class="doc-section">
+                    <h3>Loadable Modules</h3>
+                    <p>A module can also become a native loadable library that <span class="inline-code">require</span> loads at run time. For a Lua module, build it with <span class="inline-code">--shared</span>:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">sh</span><span>Build</span></div>
+                        <div class="code-body"><span class="prompt">$</span> clx mylib.lua --shared -o mylib.so     <span class="comment"># Linux and macOS</span>
+<span class="prompt">$</span> clx mylib.lua --shared -o mylib.dll    <span class="comment"># Windows</span></div>
+                    </div>
+                    <p>Without <span class="inline-code">-o</span>, the library is named after the input file and gets <span class="inline-code">.so</span> on Linux and macOS (<span class="inline-code">.dll</span> on Windows). On macOS you can also pass <span class="inline-code">-o mylib.dylib</span>; add <span class="inline-code">./?.dylib</span> to <span class="inline-code">package.cpath</span> when you do.</p>
+                    <p><span class="inline-code">require "mylib"</span> finds <span class="inline-code">mylib.so</span> through <span class="inline-code">package.cpath</span> (default <span class="inline-code">./?.so</span> on Linux and macOS, <span class="inline-code">./?.dll</span> on Windows) and calls its C entry point <span class="inline-code">luaopen_mylib</span>. The program does not need <span class="inline-code">--dynamic</span>, and the C searcher is <span class="inline-code">package.searchers[3]</span> in every build. Dots become underscores in the symbol, so <span class="inline-code">require "a.b"</span> calls <span class="inline-code">luaopen_a_b</span>. The loader checks the <span class="inline-code">clx_module_abi</span> marker that clx adds to each <span class="inline-code">--shared</span> module; a C/C++ module gets it by compiling with <span class="inline-code">-DCLX_DYNAMIC_MODULE</span>. A stock Lua C module does not have it and is rejected with <span class="inline-code">&lt;path&gt; is not a valid clx shared library</span>; link those with <span class="inline-code">--modules</span>.</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">lua</span><span>main.lua</span></div>
+                        <div class="code-body"><span class="kw">local</span> mylib = <span class="fn">require</span>(<span class="str">"mylib"</span>)
+<span class="fn">print</span>(mylib.answer)</div>
+                    </div>
+                    <h4>Building a C/C++ loadable module</h4>
+                    <p>You can also build a loadable module directly in C or C++ with the clx C++ API — no Lua input or <span class="inline-code">--shared</span> needed. Export the module entry point <span class="inline-code">luaopen_&lt;name&gt;</span> with C linkage (taking <span class="inline-code">clx::LState*</span> and returning <span class="inline-code">clx::LValue</span>) and compile with <span class="inline-code">-DCLX_DYNAMIC_MODULE</span>; <span class="inline-code">&lt;clx.h&gt;</span> defines and exports the <span class="inline-code">clx_module_abi</span> marker for you:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">cpp</span><span>mylib.cpp</span></div>
+                        <div class="code-body"><span class="pp">#include &lt;clx.h&gt;</span>
 
+<span class="kw">extern</span> <span class="str">"C"</span> <span class="kw">CLX_API</span> <span class="kw">clx::LValue</span> luaopen_mylib(<span class="kw">clx::LState</span>* L) {
+    <span class="kw">clx::LValue</span> t = L-&gt;create_table();
+    <span class="kw">clx::LTable</span>* mod = <span class="kw">static_cast</span>&lt;<span class="kw">clx::LTable</span>*&gt;(t.as_pointer());
+
+    mod-&gt;bind(L, <span class="str">"add"</span>,
+        [](<span class="kw">clx::LState</span>*, <span class="kw">const</span> <span class="kw">clx::LValue</span>* args, <span class="kw">size_t</span>) -&gt; <span class="kw">clx::MultiValue</span> {
+            <span class="kw">return</span> <span class="kw">clx::MultiValue</span>(<span class="kw">clx::LValue</span>(args[0].as_number() + args[1].as_number()));
+        });
+
+    <span class="kw">return</span> t;
+}</div>
+                    </div>
+                    <p>Compile it as a shared library and load it the same way:</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">Linux</span><span>g++/clang++</span></div>
+                        <div class="code-body"><span class="prompt">$</span> g++ -shared -fPIC -std=c++20 -DCLX_DYNAMIC_MODULE -I./include mylib.cpp -o mylib.so</div>
+                    </div>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">macOS</span><span>g++/clang++</span></div>
+                        <div class="code-body"><span class="prompt">$</span> g++ -dynamiclib -fPIC -std=c++20 -DCLX_DYNAMIC_MODULE -Wl,-undefined,dynamic_lookup -I./include mylib.cpp -o mylib.so</div>
+                    </div>
+                    <p>On Linux and macOS the runtime symbols stay undefined in the library and are resolved from the host program at load time, so the host must link the full runtime (it does when it can <span class="inline-code">require</span>, use <span class="inline-code">package.loadlib</span>, or load a <span class="inline-code">--modules</span> archive). On Windows the DLL links the runtime archive and carries its own copy; also define <span class="inline-code">CLX_BUILD_AS_DLL</span> (or use <span class="inline-code">/DCLX_BUILD_AS_DLL</span>) so <span class="inline-code">CLX_API</span> exports the symbols. <span class="inline-code">CLX_DYNAMIC_MODULE</span> emits a weak/COMDAT definition, so multi-file modules are fine. Names with dots use underscores, exactly like stock Lua: <span class="inline-code">luaopen_a_b</span> for <span class="inline-code">require "a.b"</span>.</p>
+                    <p><span class="inline-code">package.loadlib(path, symbol)</span> loads one clx loadable module (built with <span class="inline-code">--shared</span> or in C/C++) from an explicit path and returns its loader function. It checks the same <span class="inline-code">clx_module_abi</span> marker and rejects a stock Lua C module with the result <span class="inline-code">"init"</span>. On Linux the running program exports the runtime symbols when it can load code at run time (it references <span class="inline-code">require</span>, <span class="inline-code">package</span>, or <span class="inline-code">loadlib</span>, links a <span class="inline-code">--modules</span> archive, uses <span class="inline-code">--dynamic</span>, or builds with <span class="inline-code">--debug</span>); on macOS the library resolves them at load time; on Windows the DLL links its own copy. Build the module with the same clx version as the program, and set <span class="inline-code">package.cpath</span> before the first <span class="inline-code">require</span> to load from another directory.</p>
+                    <h4>How the loader finds a module</h4>
+                    <ol>
+                        <li><span class="inline-code">require "mylib"</span> tries each <span class="inline-code">package.cpath</span> template in order. Dots in the name become directory separators, so <span class="inline-code">require "a.b"</span> looks for <span class="inline-code">a/b.so</span> with the default path.</li>
+                        <li>The first readable file is loaded. The symbol is <span class="inline-code">luaopen_</span> plus the module name with dots replaced by underscores: <span class="inline-code">require "a.b"</span> calls <span class="inline-code">luaopen_a_b</span>.</li>
+                        <li>The file must also export <span class="inline-code">clx_module_abi</span>. A stock Lua C module does not have this marker and is rejected with <span class="inline-code">&lt;path&gt; is not a valid clx shared library</span>; link those with <span class="inline-code">--modules</span> instead.</li>
+                        <li>The loader runs with the module name and the library path as arguments. <span class="inline-code">require</span> stores a non-<span class="inline-code">nil</span> result in <span class="inline-code">package.loaded</span>. The library stays loaded for the life of the program.</li>
+                    </ol>
+                    <p>If no file is found, the file is not a valid clx module, or it has no entry symbol, <span class="inline-code">require</span> raises <span class="inline-code">module 'mylib' not found:</span> followed by the paths it tried and the reason. <span class="inline-code">package.loadlib(path, symbol)</span> returns <span class="inline-code">nil</span>, a message, and <span class="inline-code">"open"</span> (the file did not load) or <span class="inline-code">"init"</span> (the file loaded but is not a valid clx module or has no such symbol) on failure.</p>
+                    <h4>Rules and limits</h4>
+                    <ul>
+                        <li>For a <span class="inline-code">--shared</span> Lua module, the module name is the input file's stem. <span class="inline-code">require "mylib"</span> needs the file <span class="inline-code">mylib.so</span> and the symbol <span class="inline-code">luaopen_mylib</span>. A C/C++ module follows the same naming.</li>
+                        <li>On Linux the running program exports the runtime symbols when it can load code at run time (it references <span class="inline-code">require</span>, <span class="inline-code">package</span>, or <span class="inline-code">loadlib</span>, links a <span class="inline-code">--modules</span> archive, uses <span class="inline-code">--dynamic</span>, or builds with <span class="inline-code">--debug</span>). On macOS the library resolves them at load time. The program must have the runtime functions the module calls.</li>
+                        <li>On Windows the DLL links the runtime archive, so it carries its own copy.</li>
+                        <li><span class="inline-code">--shared</span> builds one <span class="inline-code">.lua</span> file as a loadable module. C/C++ loadable modules are built outside the clx driver. <span class="inline-code">--modules</span> names user static archives, and those are rejected; std modules come from the program.</li>
+                        <li>Build the module with the same clx version as the program. The two share the runtime's data layout.</li>
+                        <li>A loadable module can <span class="inline-code">require</span> other modules, including other loadable modules. A <span class="inline-code">--dynamic</span> chunk can also <span class="inline-code">require</span> a loadable module through the program's <span class="inline-code">package.cpath</span>.</li>
+                    </ul>
+                </div>
 
                 <div class="doc-section">
                     <h3>C++ Native Modules (Statically Linked)</h3>
@@ -2163,7 +2256,9 @@ utils.help()</div>
                     <div class="code-block">
                         <div class="code-body"><span class="prompt">$</span> clx main.lua --minimal --modules string,io,math -o main</div>
                     </div>
-                    <p>Names matching a std module (<span class="inline-code">base</span>, <span class="inline-code">package</span>, <span class="inline-code">string</span>, <span class="inline-code">table</span>, <span class="inline-code">math</span>, <span class="inline-code">io</span>, <span class="inline-code">os</span>, <span class="inline-code">utf8</span>, <span class="inline-code">coroutine</span>) always resolve to the runtime's archives, never to a same-named user file. Using a std global without its module (for example <span class="inline-code">string.format</span> in a bare <span class="inline-code">--minimal</span> build) fails at runtime with an index-on-nil error — add the module and rebuild.</p>
+                    <p>Executable builds also select link-level runtime objects from the features the compiled scripts use. <span class="inline-code">libclx_link_tables</span> and <span class="inline-code">libclx_link_gc</span> come as a pair: a small string-key environment table and no-op collector hooks for scripts that do not need full tables, the collector, or other full-runtime features. <span class="inline-code">libclx_link_threads</span> replaces the coroutine code when the script does not use coroutines. Scripts that need full tables, metatables, GC, std modules, native modules, or coroutines link the full runtime. The driver links these objects before the core archive in every executable mode (<span class="inline-code">--size</span>, <span class="inline-code">--fast</span>, <span class="inline-code">--debug</span>, and <span class="inline-code">--minimal</span>). They are installed to <span class="inline-code">&lt;libdir&gt;/clx</span> as <span class="inline-code">libclx_link_&lt;name&gt;[_size].o</span> on POSIX and <span class="inline-code">clx_link_&lt;name&gt;[_size].obj</span> on Windows.</p>
+                    <p>In a normal build, the standard libraries open at startup only when the program can reach them. String literals alone do not open the string library. It opens for a runtime reference to the <span class="inline-code">string</span> global (for example <span class="inline-code">local m = string</span>), a string method or dynamic field access, metatable inspection, or <span class="inline-code">--modules string</span>. Direct calls such as <span class="inline-code">string.upper("abc")</span> that compile to runtime helpers do not open it.</p>
+                    <p>Names matching a std module (<span class="inline-code">base</span>, <span class="inline-code">package</span>, <span class="inline-code">string</span>, <span class="inline-code">table</span>, <span class="inline-code">math</span>, <span class="inline-code">io</span>, <span class="inline-code">os</span>, <span class="inline-code">utf8</span>, <span class="inline-code">coroutine</span>, <span class="inline-code">debug</span>) always resolve to the runtime's archives, never to a same-named user file. Using a std function without its module (for example <span class="inline-code">string.format</span> in a bare <span class="inline-code">--minimal</span> build) is caught at link time as an undefined <span class="inline-code">clx::str_format</span> reference — add the module and rebuild. Reaching the library through a value instead (for example <span class="inline-code">local s = string; s.format(...)</span>, or <span class="inline-code">("x"):rep(2)</span>) compiles, then fails at runtime with an index-on-nil or call-a-nil-value error.</p>
                 </div>
 
                 <div class="doc-section">
@@ -2246,13 +2341,19 @@ utils.help()</div>
                     <div class="code-block">
                         <div class="code-body"><span class="prompt">$</span> clx mylib.lua --static --output mylib</div>
                     </div>
-                    <p>This produces <span class="inline-code">libmylib.a</span> on Linux/macOS or <span class="inline-code">mylib.lib</span> on Windows.</p>
+                    <p>This produces <span class="inline-code">mylib.a</span> on Linux/macOS or <span class="inline-code">mylib.lib</span> on Windows.</p>
 
                     <h4>Object File</h4>
                     <div class="code-block">
                         <div class="code-body"><span class="prompt">$</span> clx mylib.lua --object --output mylib</div>
                     </div>
                     <p>This produces <span class="inline-code">mylib.o</span> on Linux/macOS or <span class="inline-code">mylib.obj</span> on Windows.</p>
+
+                    <h4>Loadable Module</h4>
+                    <div class="code-block">
+                        <div class="code-body"><span class="prompt">$</span> clx mylib.lua --shared -o mylib.so</div>
+                    </div>
+                    <p>This produces <span class="inline-code">mylib.so</span> on Linux/macOS. On Windows, name it <span class="inline-code">mylib.dll</span>. <span class="inline-code">require "mylib"</span> loads it through <span class="inline-code">package.cpath</span> at run time; see <a href="#doc-modules">Loadable Modules</a> above.</p>
 
                     <p>All export <span class="inline-code">luaopen_mylib</span>. A host C++ program links against the static library:</p>
                     <div class="code-block">
@@ -2294,7 +2395,8 @@ utils.help()</div>
 <span class="flag">--minimal</span>          Link base + package only; add std modules back with <span class="flag">--modules</span>
 <span class="flag">--dynamic</span>          Link the embedded Lua 5.5 VM and enable load, loadfile, and dofile
 <span class="flag">--static</span>           Compile to static library (exports <span class="fn">luaopen_</span>*)
-<span class="flag">--object</span>           Compile to object file (exports <span class="fn">luaopen_</span>*)</div>
+<span class="flag">--object</span>           Compile to object file (exports <span class="fn">luaopen_</span>*)
+<span class="flag">--shared</span>           Compile one .lua file to a loadable module (exports <span class="fn">luaopen_</span>* with C linkage)</div>
                     </div>
                 </div>
 
@@ -3230,7 +3332,7 @@ std::string s = std::format(<span class="str">"{}"</span>, t);      <span class=
                             </thead>
                             <tbody>
                                 <tr><td><span class="inline-code">lua_checkstack</span></td><td>always returns <span class="inline-code">1</span>; depth is bounded by the C stack rather than a slot budget, and clx raises stock's <span class="inline-code">"stack overflow"</span> before the C stack is exhausted</td></tr>
-                                <tr><td><span class="inline-code">luaL_openselectedlibs</span></td><td>no-op, which makes the <span class="inline-code">luaL_openlibs(L)</span> macro a no-op. Standard libraries are already open (unless you build with <span class="inline-code">--minimal</span>)</td></tr>
+                                <tr><td><span class="inline-code">luaL_openselectedlibs</span></td><td>no-op, which makes the <span class="inline-code">luaL_openlibs(L)</span> macro a no-op. Libraries are opened by the runtime: a regular build opens only the base functions and standard libraries the program can reach, and <span class="inline-code">--minimal</span> opens only base + package; the C API cannot bring missing libraries back</td></tr>
                                 <tr><td><span class="inline-code">luaL_register</span></td><td>not present — removed from Lua in 5.2</td></tr>
                             </tbody>
                         </table>
@@ -3354,7 +3456,7 @@ std::string s = std::format(<span class="str">"{}"</span>, t);      <span class=
                                 <tr><td><span class="inline-code">lua_newuserdatauv(L, sz, nuvalue)</span></td><td><span class="inline-code">nuvalue</span> is ignored — there is no upper bound on user values. <span class="inline-code">n &lt;= 0</span> (or a non-userdata index) makes <span class="inline-code">lua_getiuservalue</span> return <span class="inline-code">LUA_TNONE</span> / <span class="inline-code">lua_setiuservalue</span> return <span class="inline-code">0</span>; any <span class="inline-code">n &gt; 0</span> succeeds with the stored (or nil) value</td></tr>
                                 <tr><td><span class="inline-code">lua_pushexternalstring(L, s, len, falloc, ud)</span></td><td>clx copies the bytes into its own arena and calls <span class="inline-code">falloc(ud, s, len+1, 0)</span> <strong>immediately</strong>, so your buffer must be freeable right away and must not be reused</td></tr>
                                 <tr><td><span class="inline-code">luaL_testudata(L, idx, "FILE*")</span></td><td>returns a pointer to a <strong>single shared scratch slot</strong> in the state, overwritten by the next such call. Copy the <span class="inline-code">FILE*</span> out before calling it again</td></tr>
-                                <tr><td><span class="inline-code">luaL_openlibs</span></td><td>no-op; libraries are opened by the runtime. With <span class="inline-code">--minimal</span> they are absent and the C API cannot bring them back</td></tr>
+                                <tr><td><span class="inline-code">luaL_openlibs</span></td><td>no-op; libraries are opened by the runtime. A regular build opens only the base functions and standard libraries the program references; with <span class="inline-code">--minimal</span> only base + package are open, and the C API cannot bring the rest back</td></tr>
                                 <tr><td>Warnings</td><td><span class="inline-code">lua_setwarnf</span>/<span class="inline-code">lua_warning</span> work for C-to-C calls, but clx's own runtime warnings do not route through them</td></tr>
                                 <tr><td>Module initialisation</td><td>openers run at program startup, before the entry chunk, and all of them run regardless of whether anything calls <span class="inline-code">require</span></td></tr>
                                 <tr><td><span class="inline-code">lua_getextraspace</span></td><td>backed by real reserved bytes in front of every <span class="inline-code">lua_State</span>, so the macro behaves as in stock</td></tr>
@@ -3395,6 +3497,66 @@ std::string s = std::format(<span class="str">"{}"</span>, t);      <span class=
                 </div>
             </section>
 
+            <!-- ═══ Doc: Inline C++ ═══ -->
+            <section id="doc-extern" class="section doc-section" role="tabpanel">
+                <h2>
+                    <span class="section-title-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg></span>
+                    Inline C++ with extern
+                </h2>
+                <div class="doc-section">
+                    <p><span class="inline-code">extern [[ ... ]]</span> inserts a C++ block into the generated translation unit and registers the functions it defines. It is a clx extension, not part of Lua 5.5.</p>
+                    <div class="code-block">
+                        <div class="code-header"><span class="lang">lua</span><span>example.lua</span></div>
+                        <div class="code-body"><span class="kw">extern</span> [[
+<span class="pp">#include &lt;cmath&gt;</span>
+
+<span class="kw">static clx::MultiValue</span> cxx_hypot(<span class="kw">clx::LState</span>* L, <span class="kw">const clx::LValue</span>* args, <span class="kw">size_t</span> count)
+{
+    <span class="kw">double</span> x = <span class="fn">clx::check_number</span>(L, count &gt; <span class="str">0</span> ? args[<span class="str">0</span>] : <span class="kw">clx::LValue</span>());
+    <span class="kw">double</span> y = <span class="fn">clx::check_number</span>(L, count &gt; <span class="str">1</span> ? args[<span class="str">1</span>] : <span class="kw">clx::LValue</span>());
+    <span class="kw">return</span> <span class="kw">clx::LValue</span>(<span class="fn">std::sqrt</span>(x * x + y * y));
+}
+]]
+
+<span class="fn">print</span>(<span class="fn">cxx_hypot</span>(<span class="str">3</span>, <span class="str">4</span>)) <span class="comment">-- 5.0</span></div>
+                    </div>
+                    <p>The argument is one string. A long-bracket string keeps the C++ text unchanged; escape sequences need a normal Lua string.</p>
+                </div>
+                <div class="doc-section">
+                    <h3>Automatic registration</h3>
+                    <p>clx scans the block for top-level function definitions. Every function that follows the clx signature is registered by name:</p>
+                    <div class="code-block">
+                        <div class="code-body"><span class="kw">clx::MultiValue</span> name(<span class="kw">clx::LState</span>* L, <span class="kw">const clx::LValue</span>* args, <span class="kw">size_t</span> count)
+<span class="kw">clx::LValue</span> name(<span class="kw">clx::LState</span>* L, <span class="kw">const clx::LValue</span>* args, <span class="kw">size_t</span> count)</div>
+                    </div>
+                    <p>A function with any other return type stays an ordinary C++ helper and is not registered. A global <span class="inline-code">extern</span> statement registers each name in <span class="inline-code">_ENV</span> when the module opens, so the script calls it like any global function. Add <span class="inline-code">local</span> before <span class="inline-code">extern</span> to bind the functions as locals instead. <span class="inline-code">local extern</span> does not write to <span class="inline-code">_ENV</span>; the names follow block scope, shadowing, and upvalue capture, and can appear in any block or function. A global <span class="inline-code">extern</span> must be at file scope.</p>
+                </div>
+                <div class="doc-section">
+                    <h3>Replacing extern</h3>
+                    <p><span class="inline-code">extern</span> is a builtin global function name, not a keyword. A script can replace it like any other global. <span class="inline-code">function extern(...)</span>, <span class="inline-code">_G.extern = ...</span>, and <span class="inline-code">_ENV.extern = ...</span> also replace the builtin. A local <span class="inline-code">extern</span> shadows it in that scope. An extern block written before the replacement still compiles as C++; calls after the replacement use the new function.</p>
+                </div>
+                <div class="doc-section">
+                    <h3>The scan</h3>
+                    <p>The scanner is line based. It watches brace depth, so it only accepts functions at top level of the block. It reads the identifier before the first <span class="inline-code">(</span> and accepts the definition when a <span class="inline-code">{</span> follows the closing <span class="inline-code">)</span> on the same line or on the next non-empty line. <span class="inline-code">#include</span>, <span class="inline-code">#pragma</span>, comments, <span class="inline-code">using</span>, types, and variables are left alone. Keep each parameter list on one line so the scanner can see the closing <span class="inline-code">)</span>.</p>
+                </div>
+                <div class="doc-section">
+                    <h3>Where the code goes</h3>
+                    <p>Every block is written at file scope, after <span class="inline-code">&lt;clx.h&gt;</span> and before the generated module body. A block can contain <span class="inline-code">#include</span> directives, <span class="inline-code">#pragma</span> lines, types, constants, and functions. It can use the clx C++ API directly. No include or link option is added. C++ diagnostics use <span class="inline-code">#line</span> directives, so an error in the block points at the matching Lua line. <span class="inline-code">extern</span> is a statement; the parser removes it, so it has no runtime cost of its own.</p>
+                </div>
+                <div class="doc-section">
+                    <h3>Limits</h3>
+                    <ul>
+                        <li>Functions must be defined at file scope of the block, not in a namespace, a class, or a function body. Nested definitions are not registered.</li>
+                        <li>Do not put a clx-signature function in a template or define overloads. The scanner sees the name, and the generated code cannot choose the function.</li>
+                        <li>The scanner ignores declarations, <span class="inline-code">extern "C"</span> blocks, and lambdas. Preprocessor conditionals are not evaluated: a function inside <span class="inline-code">#if 0</span> is still registered and fails to compile.</li>
+                        <li>Two blocks cannot define the same C++ function name, even in different Lua scopes, because all blocks are emitted at file scope.</li>
+                        <li>The block belongs to the compiled program. Runtime-loaded chunks (<span class="inline-code">load</span>, <span class="inline-code">loadfile</span>, <span class="inline-code">dofile</span>, and <span class="inline-code">require</span> of a <span class="inline-code">.lua</span> file) do not see it. Each source file has its own blocks.</li>
+                        <li>For a third-party library, pass its link flags to clx as usual. Headers the compiler can reach need no new option.</li>
+                    </ul>
+                    <p><span class="inline-code">examples/calendar/calendar.lua</span> is a complete program that defines native functions with the C++20 <span class="inline-code">&lt;chrono&gt;</span> calendar and calls them from Lua. For full details, see <span class="inline-code">doc/extern-cpp.md</span>.</p>
+                </div>
+            </section>
+
             <!-- ═══ Doc: Compatibility ═══ -->
             <section id="doc-compatibility" class="section doc-section" role="tabpanel">
                 <h2>
@@ -3403,6 +3565,13 @@ std::string s = std::format(<span class="str">"{}"</span>, t);      <span class=
                 </h2>
                 <div class="doc-section">
                     <p><span class="bright">clx</span> targets Lua 5.5.1 compatibility — the official 5.5.1 test suite runs against compiled binaries. The entire core language, control flow, tables, metatables, coroutines, and standard libraries are supported out of the box; the items below are grouped by area. This is a snapshot — real-world testing is still ongoing.</p>
+
+                    <div class="compat-group">
+                        <div class="compat-group-label">clx extensions</div>
+                        <div class="compat-chips">
+                            <span class="compat-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>extern [[...]] (inline C++ — see <a href="#doc-extern">Inline C++</a>)</span>
+                        </div>
+                    </div>
 
                     <div class="compat-group">
                         <div class="compat-group-label">Core Language</div>
@@ -3466,9 +3635,9 @@ std::string s = std::format(<span class="str">"{}"</span>, t);      <span class=
                     <div class="compat-group">
                         <div class="compat-group-label">Modules</div>
                         <div class="compat-chips">
-                            <span class="compat-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>require (file modules need --dynamic)</span>
-                            <span class="compat-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>package.path / searchers / searchpath</span>
-                            <span class="compat-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>native modules via --modules (static link)</span>
+                            <span class="compat-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>require (Lua files need --dynamic; --shared works)</span>
+                            <span class="compat-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>package.path / cpath / searchers / loadlib / searchpath</span>
+                            <span class="compat-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>native modules via --modules (static) and --shared (loadable)</span>
                         </div>
                     </div>
 
@@ -3508,7 +3677,7 @@ std::string s = std::format(<span class="str">"{}"</span>, t);      <span class=
                         </div>
                         <div class="feature-card">
                             <div class="feature-title"><span class="inline-code">require()</span> of file modules</div>
-                            <div class="feature-desc">Requires <span class="inline-code">--dynamic</span> — loads <span class="inline-code">package.path</span> matches and executes them on the embedded VM; bundled and <span class="inline-code">--modules</span> modules always work.</div>
+                            <div class="feature-desc">Requires <span class="inline-code">--dynamic</span> — loads <span class="inline-code">package.path</span> matches and executes them on the embedded VM; bundled and <span class="inline-code">--modules</span> modules always work, and <span class="inline-code">--shared</span> libraries load through <span class="inline-code">package.cpath</span>.</div>
                         </div>
                         <div class="feature-card">
                             <div class="feature-title"><span class="inline-code">string.dump()</span></div>

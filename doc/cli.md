@@ -20,6 +20,7 @@ compiler underneath (see [Pass-through options](#pass-through-options)).
 | `--executable` | Build a runnable program (the default) |
 | `--object` | Build an object file (`.o`/`.obj`) you can link yourself |
 | `--static` | Build a static library (`.a`/`.lib`) |
+| `--shared` | Build one `.lua` file as a loadable module (`.so`/`.dylib`/`.dll`) that `require` loads at run time |
 
 ### Name your output
 
@@ -113,6 +114,19 @@ clx script.lua --static
 # Produces script.a (or script.lib on Windows)
 ```
 
+### Build a loadable module
+
+```bash
+clx mylib.lua --shared -o mylib.so
+# Produces mylib.so, which require "mylib" loads at run time
+# On Windows, use -o mylib.dll
+```
+
+The program needs no `--dynamic`: it finds the library through `package.cpath`
+(`./?.so` on Linux and macOS, `./?.dll` on Windows) and calls its
+`luaopen_mylib` entry point. See
+[Loadable modules](./modules.md#loadable-modules---shared).
+
 ## Choosing speed vs. size
 
 | Goal | Use | Notes |
@@ -122,7 +136,37 @@ clx script.lua --static
 
 In practice, most ordinary programs won't notice a big difference between the
 two. Choose `--fast` when your program is dominated by math or other
-computations, and `--size` when binary size matters more.
+computations, and `--size` when binary size matters more. Both use LTO
+(`-flto=auto`) on GCC/Clang outside Windows; `--debug` does not.
+
+## Adaptive runtime linking
+
+Executable builds choose link-level runtime components from the Lua sources.
+
+The choice is automatic in every executable build, including `--size`,
+`--fast`, `--debug`, and `--minimal`. Object, static, and shared builds do not
+use these objects.
+
+In a normal build, standard libraries also open on demand. The runtime registers only the base functions and libraries the program can reach. For example, string literals alone do not open the string library. It opens when the script uses the `string` global, a string method or dynamic field access, metatable inspection, or `--modules string`.
+
+## Incremental builds
+
+clx keeps successful build artifacts in a cache. A rebuild reuses them when
+the inputs did not change.
+
+- Each input Lua file becomes its own object file in the cache. When one file
+  changes, only that file's object is rebuilt; the other modules are reused and
+  the program is linked again.
+- When nothing changed at all, clx copies the last executable and returns at
+  once, before parsing any Lua.
+- The cache key covers the source text of every input, the clx options, the
+  version, and the runtime headers and libraries. A different key means a full
+  build.
+- `--cpp`, `--object`, `--static` and `--shared` builds do not use the cache.
+- The cache never changes the result: a reused artifact is the exact output of
+  the same inputs.
+
+The first build is unchanged in speed. Later builds of the same sources are faster.
 
 ## Environment variables
 
@@ -130,6 +174,8 @@ computations, and `--size` when binary size matters more.
 |----------|---------------|
 | `CLX_CXX` | C++ compiler used to build your programs (falls back to the compiler that built clx). The executable name picks the flag style: `cl` and `clang-cl` get MSVC-style flags, anything else gets GCC-style flags. |
 | `CLX_ARCH` | Target CPU baked into clx's runtime libs and injected into every program clx compiles (including `--debug`). Values: `sse2`, `avx`, `avx2`, `native` on x86; `native`, `generic` on ARM. Opting into AVX2 or newer enables faster SIMD paths in the runtime. An explicit user `-march=`/`-mcpu=` flag takes precedence and the baked default is not added. |
+| `CLX_CACHE_DIR` | Where built artifacts are cached. Default: `$XDG_CACHE_HOME/clx`, or `~/.cache/clx` on Linux and macOS; `%LOCALAPPDATA%\clx\cache` on Windows. |
+| `CLX_NO_CACHE` | Set to `1` to disable the build cache and always compile. |
 | `CLX_GC_MODE` | Collector for compiled programs: `generational` (default) or `incremental` (the legacy collector). |
 | `CLX_GC_MINOR_KB` | Pins the minor-collection threshold in kilobytes. Without it the threshold is adaptive: starts at 256 KB and re-paces each minor, capped at 8192 KB. |
 | `CLX_GC_MAJOR_KB` | Old-generation budget in kilobytes that triggers a full collection (default 32768). |
@@ -151,8 +197,8 @@ computations, and `--size` when binary size matters more.
   consistent. On Windows clx builds with MSVC or with LLVM's `clang-cl`
   (`build.bat clang-cl`); `CLX_CXX=cl` / `CLX_CXX=clang-cl` switches the
   compiler for a single run.
-- **Windows** outputs `.exe` / `.obj` / `.lib`; **Linux/macOS** outputs files
-  with no extension / `.o` / `.a`.
+- **Windows** outputs `.exe` / `.obj` / `.lib` / `.dll`; **Linux/macOS** outputs
+  files with no extension / `.o` / `.a` / `.so` (`.dylib` if you name it so).
 
 ## Building clx from source
 

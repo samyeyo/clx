@@ -30,7 +30,10 @@ A `--dynamic` build adds three familiar global functions from Lua 5.5:
 
 It also completes `require()`: `package.searchers[2]` loads Lua file modules found via
 `package.path`, so multi-file programs and libraries work as they do in stock Lua.
-Keep in mind that these modules are **executed on the embedded Lua 5.5 VM** — they
+The C searcher (`package.searchers[3]`) is separate: it loads compiled libraries
+from `package.cpath` in every build mode, so `--shared` modules do not need
+`--dynamic` (see [Loadable modules](./modules.md#loadable-modules---shared)).
+Keep in mind that these Lua file modules are **executed on the embedded Lua 5.5 VM** — they
 are not AOT-compiled, exactly like chunks loaded with `loadfile`:
 
 ```lua
@@ -48,13 +51,16 @@ Concretely, this means:
   converted (copied or proxied) into the compiled environment, like any value
   returned by a loaded chunk.
 - **AOT modules take precedence.** Modules bundled at compile time or registered in
-  `package.preload` are found by the preload searcher before the file searcher is
-  consulted.
+  `package.preload` are found first. The C searcher (`package.cpath`) runs after
+  the Lua-file searcher, so in a `--dynamic` build a `.lua` file with the same
+  name wins over a compiled library.
 
 In plain AOT builds `package.path`, `package.searchers`, and `package.searchpath`
 still exist, but the file searcher only reports that `--dynamic` is required.
 Modules registered in `package.preload` (including statically linked native modules
-via `--modules`) load in every build mode.
+via `--modules`) load in every build mode. A compiled library from
+`package.cpath` also loads in every build mode; see
+[Loadable modules](./modules.md#loadable-modules---shared).
 
 ### `load`
 
@@ -153,8 +159,9 @@ What this means in practice:
   loops inside a loaded chunk.
 - **Loaded code keeps its own libraries.** A chunk runs on the embedded VM's
   `string`, `math`, `table`, and friends, so a compiled module isn't
-  automatically visible to it through `require`. Bundled modules and anything in
-  `package.preload` do resolve. Inside a chunk, `require` consults the VM's own
+  automatically visible to it through `require`. Bundled modules, anything in
+  `package.preload`, and loadable modules from `package.cpath` do resolve.
+  Inside a chunk, `require` consults the VM's own
   `package.loaded` first — so `require "debug"` reaches the VM's complete
   library — and falls through to clx's `require` for everything else, which
   means `package.path` and `package.loaded` are shared state.
