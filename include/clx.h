@@ -559,8 +559,13 @@ CLX_INLINE_HOT bool rawequal(const LValue& a, const LValue& b)
         return a.as_number() == static_cast<double>(b.as_integer());
     if (a.type != b.type)
         return false;
-    if (a.type == ValueType::String)
-        return a.val.payload.u64 == b.val.payload.u64;
+    if (a.type == ValueType::String) {
+        if (a.val.payload.u64 == b.val.payload.u64)
+            return true;
+        uint32_t al = a.string_len();
+        uint32_t bl = b.string_len();
+        return al == bl && clx_memcmp(a.as_string(), b.as_string(), al) == 0;
+    }
     if (a.type == ValueType::Boolean)
         return a.as_bool() == b.as_bool();
     if (a.type == ValueType::Nil)
