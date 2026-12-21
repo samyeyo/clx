@@ -13,6 +13,21 @@
 //---------- lua_State: opaque target of the Lua 5.5 C API (defined in include/lua.h)
 struct lua_State;
 
+//------------------ CLX_DYNAMIC_MODULE: exports the clx_module_abi marker for a loadable module built outside clx
+#ifdef CLX_DYNAMIC_MODULE
+#if defined(_MSC_VER)
+extern "C" CLX_API inline int clx_module_abi(void)
+{
+    return 1;
+}
+#else
+extern "C" CLX_API __attribute__((weak)) int clx_module_abi(void)
+{
+    return 1;
+}
+#endif
+#endif
+
 namespace clx {
 
 //------------------ Creates a nil LValue
