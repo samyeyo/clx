@@ -152,7 +152,16 @@ MultiValue table_concat(LState *L, const LValue *args, size_t count) {
                 stock_type_name(v), static_cast<long long>(k));
             throw_runtime_error(file_line_prefix(L) + cbuf);
         }
-        sb.append(L, v);
+        if (v.type == String) {
+            if (v.val.payload.u64 == 0)
+                sb.append("", 0);
+            else if ((v.val.payload.u64 >> 56) != 0)
+                sb.append_owned(v.as_string(), v.string_len());
+            else
+                sb.append(v.as_string(), v.string_len());
+        } else {
+            sb.append(L, v);
+        }
     };
     int64_t k = i;
     for (; k < j; ++k) {
@@ -171,6 +180,21 @@ MultiValue table_insert(LState *L, const LValue *args, size_t count) {
     if (count != 2 && count != 3)
         throw_runtime_error(file_line_prefix(L) + "wrong number of arguments to 'insert'");
     LTable *list = check_table(L, args[0]);
+    if (count == 2 && !tbl_metatable(list)) {
+        LTableExt *ex = list->ext;
+        if ((!ex || ex->hash_size == 0) && list->array_size > 0
+            && list->array_size < list->array_cap
+            && table_array_prefix_len(list) == list->array_size) {
+            size_t idx = list->array_size;
+            const LValue &val = args[1];
+            gc_barrier_table(L, list, val);
+            list->array[idx] = val.val;
+            list->array_types[idx] = val.type;
+            list->array_size = idx + 1;
+            table_hint_on_array_write(list, idx, val.type);
+            return MultiValue();
+        }
+    }
     size_t len = get_array_len(L, list);
     //------------------ a metatabled table is indexed through lua_geti/lua_seti, and stock's position arithmetic wraps
     if (tbl_metatable(list)) {
@@ -330,14 +354,19 @@ MultiValue table_sort(LState *L, const LValue *args, size_t count) {
     };
 
     if (count >= 2 && args[1].type != Nil) {
-        LValue comp_func = args[1];
+        //------------------ root the table and comparator once, then the element copies for the whole sort: the comparator call itself needs no per-call RootRange with these ranges in place
+        LValue root_vals[2] = { args[0], args[1] };
+        RootRange root_vals_guard(L, root_vals, 2);
+        LValue comp_func = root_vals[1];
+        auto elems = extract_elems(list, len);
+        RootRange elems_guard(L, elems.data(), elems.size());
         auto cmp = [L, comp_func](const LValue &a, const LValue &b) mutable {
             LValue call_args[2] = { a, b };
             static constexpr CallSite sort_site = { "table.sort", 0, false, false };
-            MultiValue mr = call_function_rooted(L, comp_func, call_args, 2, &sort_site);
-            return mr.count >= 1 && mr[0].as_bool();
+            MultiValue mv = call_function_rooted(L, comp_func, call_args, 2, &sort_site);
+            LValue mr = mv.count > 0 ? mv[0] : LValue();
+            return mr.type != ValueType::Nil && mr.as_bool();
         };
-        auto elems = extract_elems(list, len);
         //------------------ the comparator runs under the C sort: a yield there has no continuation
         struct YieldBlock {
             LState *L;
@@ -345,7 +374,7 @@ MultiValue table_sort(LState *L, const LValue *args, size_t count) {
                 : L(l) { ++L->c_yield_blocked; }
             ~YieldBlock() { --L->c_yield_blocked; }
         } yb(L);
-        std::sort(elems.begin(), elems.end(), cmp);
+        std::stable_sort(elems.begin(), elems.end(), cmp);
         //------------------ stock aborts with "invalid order function for sorting" when the comparator contradicts itself
         for (size_t k = 1; k < elems.size(); ++k) {
             if (cmp(elems[k], elems[k - 1]))
