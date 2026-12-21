@@ -229,6 +229,8 @@ void Lexer::advance() {
                 pos++;
                 current_line++;
             }
+            //------------------ content_line: Lua drops one newline after the opening bracket
+            int content_line = current_line;
             size_t start = pos;
             std::string close;
             close += ']';
@@ -240,7 +242,7 @@ void Lexer::advance() {
                 if (src.compare(pos, close.size(), close) == 0) {
                     std::string_view text(src.data() + start, pos - start);
                     pos += close.size();
-                    current_token = { TokenType::TokString, text, 0, current_line, true };
+                    current_token = { TokenType::TokString, text, 0, content_line, true };
                     return;
                 }
                 pos++;

@@ -8,6 +8,7 @@
 #include "parser.h"
 #include "../codegen/codegen.h"
 #include "../codegen/helpers.h"
+#include <algorithm>
 #include <charconv>
 #include <stdexcept>
 
@@ -18,7 +19,7 @@ namespace clx {
 static constexpr const char *std_libs[] = { "print", "require", "error", "assert", "tostring", "tonumber", "type",
     "pairs", "ipairs", "next", "pcall", "xpcall", "setmetatable", "getmetatable", "rawget", "rawset", "rawlen",
     "rawequal", "collectgarbage", "load", "loadfile", "_G", "_VERSION", "warn", "math", "table", "string", "os",
-    "coroutine", "package", "debug", "io", "utf8" };
+    "coroutine", "package", "debug", "io", "utf8", "extern" };
 
 //------------------ parser_parse_numeral: Lua numeral -> int64, false when not an integer constant (hex wraps mod 2^64)
 static bool parser_parse_numeral(std::string_view text, int64_t &out) {
@@ -54,6 +55,150 @@ static bool parser_parse_numeral(std::string_view text, int64_t &out) {
     }
     out = static_cast<int64_t>(acc);
     return true;
+}
+
+//------------------ cxx_is_ident_char: true for a byte that can appear in a C++ identifier
+static bool cxx_is_ident_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+//------------------ cxx_trim: strips spaces, tabs and carriage returns from both ends of one source line
+static std::string_view cxx_trim(std::string_view s) {
+    size_t b = 0;
+    size_t e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r'))
+        b++;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r'))
+        e--;
+    return s.substr(b, e - b);
+}
+
+//------------------ cxx_track_braces: updates brace depth for one line, ignoring comments and literals
+static void cxx_track_braces(std::string_view line, int &depth, bool &block_comment) {
+    for (size_t i = 0; i < line.size(); i++) {
+        if (block_comment) {
+            if (line[i] == '*' && i + 1 < line.size() && line[i + 1] == '/') {
+                block_comment = false;
+                i++;
+            }
+            continue;
+        }
+        if (line[i] == '/' && i + 1 < line.size() && line[i + 1] == '/')
+            break;
+        if (line[i] == '/' && i + 1 < line.size() && line[i + 1] == '*') {
+            block_comment = true;
+            i++;
+            continue;
+        }
+        if (line[i] == '"' || line[i] == '\'') {
+            char quote = line[i];
+            for (i++; i < line.size(); i++) {
+                if (line[i] == '\\') {
+                    i++;
+                    continue;
+                }
+                if (line[i] == quote)
+                    break;
+            }
+            continue;
+        }
+        if (line[i] == '{') {
+            depth++;
+        } else if (line[i] == '}') {
+            depth--;
+            if (depth < 0)
+                depth = 0;
+        }
+    }
+}
+
+//------------------ cxx_scan_function_names: collects top-level function definitions in one extern block
+static void cxx_scan_function_names(std::string_view code, std::vector<std::string> &names) {
+    int depth = 0;
+    bool block_comment = false;
+    std::string pending;
+    size_t pos = 0;
+    while (pos <= code.size()) {
+        size_t nl = code.find('\n', pos);
+        std::string_view raw = code.substr(pos, (nl == std::string_view::npos ? code.size() : nl) - pos);
+        std::string_view line = cxx_trim(raw);
+        bool preprocessor = !line.empty() && line[0] == '#';
+        bool comment = line.substr(0, 2) == "//" || line.substr(0, 2) == "/*" || (!line.empty() && line[0] == '*');
+
+        if (depth == 0 && !preprocessor && !block_comment && !pending.empty()) {
+            if (line.empty() || comment) {
+            } else if (line[0] == '{') {
+                if (std::find(names.begin(), names.end(), pending) == names.end())
+                    names.push_back(pending);
+                pending.clear();
+            } else {
+                pending.clear();
+            }
+        }
+
+        if (depth == 0 && !preprocessor && !block_comment && pending.empty() && !line.empty() && line[0] != '}'
+            && line[0] != '{' && !comment) {
+            size_t open = line.find('(');
+            size_t assign = line.find('=');
+            if (open != std::string_view::npos && (assign == std::string_view::npos || assign > open)) {
+                size_t name_end = open;
+                while (name_end > 0 && (line[name_end - 1] == ' ' || line[name_end - 1] == '\t'))
+                    name_end--;
+                size_t name_start = name_end;
+                while (name_start > 0 && cxx_is_ident_char(line[name_start - 1]))
+                    name_start--;
+                std::string name;
+                if (name_start < name_end)
+                    name = std::string(line.substr(name_start, name_end - name_start));
+                bool destructor = name_start > 0 && line[name_start - 1] == '~';
+                std::string_view prefix = line.substr(0, name_start);
+                bool clx_return = prefix.find("clx::MultiValue") != std::string_view::npos
+                    || prefix.find("clx::LValue") != std::string_view::npos;
+                if (!name.empty() && !destructor && clx_return) {
+                    int parens = 0;
+                    size_t close = open;
+                    bool closed = false;
+                    for (; close < line.size(); close++) {
+                        if (line[close] == '(') {
+                            parens++;
+                        } else if (line[close] == ')') {
+                            parens--;
+                            if (parens == 0) {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (closed) {
+                        bool has_body = false;
+                        bool is_decl = false;
+                        for (size_t k = close + 1; k < line.size(); k++) {
+                            if (line[k] == '{') {
+                                has_body = true;
+                                break;
+                            }
+                            if (line[k] == ';') {
+                                is_decl = true;
+                                break;
+                            }
+                        }
+                        if (has_body) {
+                            if (std::find(names.begin(), names.end(), name) == names.end())
+                                names.push_back(name);
+                        } else if (!is_decl) {
+                            pending = name;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!preprocessor)
+            cxx_track_braces(raw, depth, block_comment);
+        if (nl == std::string_view::npos)
+            break;
+        pos = nl + 1;
+    }
 }
 
 //------------------ PARSER: constructor - initializes parser with lexer and AST context, seeds std lib symbols
@@ -132,6 +277,23 @@ SymbolType Parser::resolve_symbol(std::string_view name, int line, bool &out_is_
     out_is_global = true;
     return (implicit_globals.back() == ImplicitGlobalMode::ReadOnly) ? SymbolType::ConstGlobal
                                                                      : SymbolType::ExplicitGlobal;
+}
+
+//------------------ PARSER: is_global_extern_target - true when a target defines the replaceable global `extern`
+bool Parser::is_global_extern_target(uint32_t target) {
+    const ASTNode &n = ctx.nodes[target];
+    if (n.type == NodeType::Identifier)
+        return n.as.ident.is_global && std::string_view(n.as.ident.name, n.as.ident.length) == "extern";
+    if (n.type == NodeType::TableAccess) {
+        const ASTNode &tbl = ctx.nodes[n.as.table_access.table];
+        const ASTNode &key = ctx.nodes[n.as.table_access.key];
+        if (tbl.type != NodeType::Identifier || !tbl.as.ident.is_global || key.type != NodeType::String)
+            return false;
+        std::string_view tn(tbl.as.ident.name, tbl.as.ident.length);
+        std::string_view kn(key.as.string.text, key.as.string.length);
+        return (tn == "_G" || tn == "_ENV") && kn == "extern";
+    }
+    return false;
 }
 
 //------------------ PARSER: parse_primary - parses primary expressions (literals, identifiers, table/paren/func)
@@ -812,6 +974,8 @@ uint32_t Parser::parse_statement() {
             ident_node.as.ident.attr = Attribute::None;
             uint32_t target = add_node(ident_node);
 
+            if (is_global_extern_target(target))
+                extern_overwritten = true;
             add_symbol(current_token.text, SymbolType::ExplicitGlobal, target);
             advance();
 
@@ -896,6 +1060,8 @@ uint32_t Parser::parse_statement() {
                 ident_node.as.ident.attr = local_attr;
 
                 uint32_t id_idx = add_node(ident_node);
+                if (is_global_extern_target(id_idx))
+                    extern_overwritten = true;
                 idents.push_back(id_idx);
 
                 SymbolType sym_type
@@ -1005,6 +1171,9 @@ uint32_t Parser::parse_statement() {
             access_node.as.table_access.key = key_idx;
             target = add_node(access_node);
         }
+
+        if (is_global_extern_target(target))
+            extern_overwritten = true;
 
         uint32_t func_expr = parse_funcbody(is_method);
 
@@ -1221,6 +1390,75 @@ uint32_t Parser::parse_statement() {
         int line = current_token.line;
         advance();
 
+        if (current_token.type == TokenType::TokIdent && current_token.text == "extern") {
+            std::string_view rest = lexer.remaining_source();
+            size_t peek = 0;
+            while (peek < rest.size()
+                && (rest[peek] == ' ' || rest[peek] == '\t' || rest[peek] == '\n' || rest[peek] == '\r'))
+                peek++;
+            if (peek < rest.size() && (rest[peek] == '"' || rest[peek] == '\'' || rest[peek] == '[')) {
+                int extern_line = current_token.line;
+                advance();
+                if (current_token.type != TokenType::TokString) {
+                    throw std::runtime_error("Error: " + ctx.filename + ":" + std::to_string(extern_line)
+                        + ": local extern expects a string");
+                }
+                uint32_t code_idx = parse_primary();
+                std::string code(ctx.nodes[code_idx].as.string.text, ctx.nodes[code_idx].as.string.length);
+
+                ExternBlock block;
+                block.code = code;
+                block.line = ctx.nodes[code_idx].line;
+                block.is_local = true;
+                cxx_scan_function_names(block.code, block.names);
+
+                std::vector<uint32_t> idents;
+                std::vector<uint32_t> values;
+                for (const auto &block_name : block.names) {
+                    ctx.string_storage.push_back(block_name);
+                    const std::string &name = ctx.string_storage.back();
+                    ASTNode ident_node;
+                    ident_node.type = NodeType::Identifier;
+                    ident_node.line = extern_line;
+                    ident_node.as.ident.name = name.data();
+                    ident_node.as.ident.length = name.length();
+                    ident_node.as.ident.is_captured = false;
+                    ident_node.as.ident.is_global = false;
+                    ident_node.as.ident.attr = Attribute::None;
+                    uint32_t id_idx = add_node(ident_node);
+                    idents.push_back(id_idx);
+
+                    ASTNode fn_node;
+                    fn_node.type = NodeType::ExternFunction;
+                    fn_node.line = extern_line;
+                    fn_node.as.extern_function.name = name.data();
+                    fn_node.as.extern_function.length = name.length();
+                    values.push_back(add_node(fn_node));
+                    add_symbol(name, SymbolType::Local, id_idx);
+                }
+
+                ctx.extern_blocks.push_back(std::move(block));
+                if (idents.empty())
+                    return INVALID_NODE;
+
+                uint32_t first_id = ctx.block_statements.size();
+                for (auto id : idents)
+                    ctx.block_statements.push_back(id);
+                uint32_t first_val = ctx.block_statements.size();
+                for (auto v : values)
+                    ctx.block_statements.push_back(v);
+
+                ASTNode node;
+                node.type = NodeType::LocalDecl;
+                node.line = line;
+                node.as.local_decl.first_ident = first_id;
+                node.as.local_decl.ident_count = static_cast<uint32_t>(idents.size());
+                node.as.local_decl.first_value = first_val;
+                node.as.local_decl.value_count = static_cast<uint32_t>(values.size());
+                return add_node(node);
+            }
+        }
+
         Attribute decl_attr = Attribute::None;
         SymbolType decl_sym_type = SymbolType::Local;
         if (current_token.type == TokenType::TokLess) {
@@ -1359,7 +1597,38 @@ uint32_t Parser::parse_statement() {
             targets.push_back(parse_postfix_expression());
         } while (current_token.type == TokenType::TokComma && (advance(), true));
 
+        if (targets.size() == 1 && current_token.type != TokenType::TokAssign
+            && ctx.nodes[targets[0]].type == NodeType::CallExpression) {
+            const auto &_ec = ctx.nodes[targets[0]].as.call_expr;
+            uint32_t _et = _ec.target;
+            if (!extern_overwritten && ctx.nodes[_et].type == NodeType::Identifier
+                && ctx.nodes[_et].as.ident.is_global
+                && std::string_view(ctx.nodes[_et].as.ident.name, ctx.nodes[_et].as.ident.length) == "extern") {
+                if (current_function_depth != 0 || current_depth != 0)
+                    throw std::runtime_error("Error: " + ctx.filename + ":" + std::to_string(line)
+                        + ": extern blocks are only allowed at file scope");
+                if (_ec.arg_count != 1)
+                    throw std::runtime_error("Error: " + ctx.filename + ":" + std::to_string(line)
+                        + ": extern expects a string");
+                uint32_t _ea = ctx.block_statements[_ec.first_arg];
+                if (ctx.nodes[_ea].type != NodeType::String)
+                    throw std::runtime_error("Error: " + ctx.filename + ":" + std::to_string(line)
+                        + ": extern expects a string");
+                ExternBlock block;
+                block.code = std::string(ctx.nodes[_ea].as.string.text, ctx.nodes[_ea].as.string.length);
+                block.line = ctx.nodes[_ea].line;
+                block.is_local = false;
+                cxx_scan_function_names(block.code, block.names);
+                ctx.extern_blocks.push_back(std::move(block));
+                return INVALID_NODE;
+            }
+        }
+
         if (current_token.type == TokenType::TokAssign) {
+            for (uint32_t t : targets) {
+                if (is_global_extern_target(t))
+                    extern_overwritten = true;
+            }
             advance();
             std::vector<uint32_t> values;
             do {

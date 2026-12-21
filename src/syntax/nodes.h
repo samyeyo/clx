@@ -44,6 +44,7 @@ enum class NodeType {
     NilLiteral,
     UnaryOp,
     IntrinsicCall,
+    ExternFunction,
     ParenExpression,
     LabelStatement,
     GotoStatement,
@@ -256,6 +257,12 @@ struct ASTNode {
             uint32_t arg_count;
         } intrinsic_call;
 
+        //------------------ extern_function: C++ function bound as one Lua value (name is the C++ identifier)
+        struct {
+            const char *name;
+            size_t length;
+        } extern_function;
+
         //------------------ paren_expr: parenthesized expression
         struct {
             uint32_t expr;
@@ -277,13 +284,23 @@ struct ASTNode {
     } as;
 };
 
+//------------------ ExternBlock: raw C++ source from one `extern [[...]]` statement and its top-level functions
+struct ExternBlock {
+    std::string code;
+    int line;
+    bool is_local;
+    std::vector<std::string> names;
+};
+
 //------------------ ASTContext: holds the arena and metadata for a parsed file
 struct ASTContext {
     std::string filename;
     std::vector<ASTNode> nodes;
     std::vector<uint32_t> block_statements;
-    //------------------ string_storage: owning storage for decoded short-string literal bytes
+    //------------------ string_storage: owning storage for string literal bytes and extern function names
     std::deque<std::string> string_storage;
+    //------------------ extern_blocks: raw C++ blocks emitted at file scope in source order
+    std::vector<ExternBlock> extern_blocks;
 };
 
 //------------------ TokenType: all token kinds produced by the lexer

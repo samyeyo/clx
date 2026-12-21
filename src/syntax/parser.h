@@ -28,6 +28,8 @@ private:
     std::vector<ImplicitGlobalMode> implicit_globals;
     int current_depth = 0;
     int current_function_depth = 0;
+    //------------------ extern_overwritten: a user definition has replaced the builtin `extern` for the rest of the file
+    bool extern_overwritten = false;
     std::vector<Symbol> active_symbols;
     //------------------ advance: consume the current token and fetch the next
     void advance();
@@ -75,6 +77,8 @@ private:
     void add_symbol(std::string_view name, SymbolType type, uint32_t decl_idx);
     //------------------ resolve_symbol: look up a variable name in active scopes
     SymbolType resolve_symbol(std::string_view name, int line, bool &out_is_captured, bool &out_is_global);
+    //------------------ is_global_extern_target: true when a target defines the replaceable global `extern`
+    bool is_global_extern_target(uint32_t target);
     static constexpr uint32_t INVALID_NODE = 0xFFFFFFFF;
 };
 }
