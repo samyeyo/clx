@@ -10,6 +10,11 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 namespace clx {
 
@@ -164,7 +169,83 @@ static MultiValue pkg_searcher_luafile_aot(LState *L, const LValue *args, size_t
     return MultiValue(LValue(), LValue(L->intern_string(msg.data(), msg.size())));
 }
 
-//------------------ pkg_searcher_c: searchers[3] lists the tried cpath files, then reports that C modules link statically
+//------------------ clx_dl_open / clx_dl_sym / clx_dl_error: load a compiled module library on each platform
+static void *clx_dl_open(const std::string &path) {
+#ifdef _WIN32
+    return reinterpret_cast<void *>(LoadLibraryA(path.c_str()));
+#else
+    return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+static void *clx_dl_sym(void *lib, const char *name) {
+#ifdef _WIN32
+    return reinterpret_cast<void *>(GetProcAddress(reinterpret_cast<HMODULE>(lib), name));
+#else
+    return dlsym(lib, name);
+#endif
+}
+
+static void clx_dl_close(void *lib) {
+#ifdef _WIN32
+    FreeLibrary(reinterpret_cast<HMODULE>(lib));
+#else
+    dlclose(lib);
+#endif
+}
+
+static std::string clx_dl_error(const std::string &path) {
+#ifdef _WIN32
+    DWORD code = GetLastError();
+    char buf[256] = { 0 };
+    FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0, buf,
+        sizeof(buf) - 1, nullptr);
+    std::string msg(buf);
+    while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r' || msg.back() == ' '))
+        msg.pop_back();
+    if (msg.empty())
+        msg = "Windows error " + std::to_string(code);
+    return path + ": " + msg;
+#else
+    const char *err = dlerror();
+    return err ? std::string(err) : (path + ": unknown dlopen error");
+#endif
+}
+
+//------------------ CLX_MODULE_ABI: the value a --shared module returns from clx_module_abi
+static constexpr int CLX_MODULE_ABI = 1;
+
+//------------------ ClxOpenFn: the entry point a compiled module exports (extern "C" LValue luaopen_x(LState *))
+typedef LValue (*ClxOpenFn)(LState *);
+
+//------------------ make_dl_loader: closure that runs a loaded module's entry point; the library stays loaded for the process
+static LValue make_dl_loader(LState *L, void *fn) {
+    ClxOpenFn openf = reinterpret_cast<ClxOpenFn>(fn);
+    return L->create_closure([openf](LState *S, const LValue *, size_t) -> MultiValue { return MultiValue(openf(S)); });
+}
+
+//------------------ clx_module_abi_error: returns why a library is not a clx module, or an empty string
+static std::string clx_module_abi_error(void *lib, const std::string &path) {
+    typedef int (*ClxModuleAbiFn)(void);
+    void *abi_fn = clx_dl_sym(lib, "clx_module_abi");
+    if (!abi_fn)
+        return path + " is not a valid clx shared library";
+    int abi = reinterpret_cast<ClxModuleAbiFn>(abi_fn)();
+    if (abi != CLX_MODULE_ABI)
+        return path + ": unsupported clx module ABI " + std::to_string(abi)
+            + " (expected " + std::to_string(CLX_MODULE_ABI) + ")";
+    return std::string();
+}
+
+//------------------ pkg_error: returns nil plus an error, with an optional package.loadlib stage
+static MultiValue pkg_error(LState *L, const std::string &msg, const char *stage = nullptr) {
+    LValue err = LValue(L->intern_string(msg.data(), msg.size()));
+    if (!stage)
+        return MultiValue(LValue(), err);
+    return MultiValue(LValue(), err, LValue(L->intern_string(stage, std::strlen(stage))));
+}
+
+//------------------ pkg_searcher_c: searchers[3] loads a compiled module (.so / .dll / .dylib) from package.cpath
 static MultiValue pkg_searcher_c(LState *L, const LValue *args, size_t count) {
     if (count < 1 || args[0].type != String)
         return MultiValue(LValue(), LValue());
@@ -172,21 +253,57 @@ static MultiValue pkg_searcher_c(LState *L, const LValue *args, size_t count) {
     if (cpath.type != String)
         return MultiValue(LValue(), LValue(L->intern_string("\n\tpackage.cpath is not a string")));
     std::string tried;
-    package_searchpath(L, args[0].as_string(), args[0].string_len(), cpath.as_string(), cpath.string_len(), ".", 1,
-        CLX_DIRSEP_STR, 1, &tried);
-    tried += "\n\tno C loader (C modules must be linked statically at compile time; see --modules)";
-    return MultiValue(LValue(), LValue(L->intern_string(tried.data(), tried.size())));
+    std::string found = package_searchpath(L, args[0].as_string(), args[0].string_len(), cpath.as_string(),
+        cpath.string_len(), ".", 1, CLX_DIRSEP_STR, 1, &tried);
+    if (found.empty())
+        return MultiValue(LValue(), LValue(L->intern_string(tried.data(), tried.size())));
+
+    //------------------ luaopen_a_b_c for require "a.b.c", like stock Lua
+    std::string sym = "luaopen_";
+    for (size_t i = 0; i < args[0].string_len(); ++i) {
+        char c = args[0].as_string()[i];
+        sym += (c == '.') ? '_' : c;
+    }
+
+    void *lib = clx_dl_open(found);
+    if (!lib)
+        return pkg_error(L, "\n\t" + clx_dl_error(found));
+    //------------------ only a clx --shared module exports clx_module_abi; reject a stock Lua C module before calling it
+    std::string abi_error = clx_module_abi_error(lib, found);
+    if (!abi_error.empty()) {
+        clx_dl_close(lib);
+        return pkg_error(L, "\n\t" + abi_error);
+    }
+    void *fn = clx_dl_sym(lib, sym.c_str());
+    if (!fn) {
+        clx_dl_close(lib);
+        return pkg_error(L, "\n\t" + found + ": no symbol " + sym);
+    }
+    return MultiValue(make_dl_loader(L, fn), LValue(L->intern_string(found.data(), found.size())));
 }
 
-//------------------ pkg_loadlib: clx links native modules at compile time, so loading fails like an unopenable file
+//------------------ pkg_loadlib: package.loadlib(path, symbol) opens one library and returns its loader
 static MultiValue pkg_loadlib(LState *L, const LValue *args, size_t count) {
     if (count < 1 || args[0].type != String)
         throw_runtime_error("bad argument #1 to 'loadlib' (string expected)");
-    std::string msg = "dynamic loading of '";
-    msg.append(args[0].as_string(), args[0].string_len());
-    msg += "' is not supported: link native modules at compile time with --modules";
-    return MultiValue(LValue(), LValue(L->intern_string(msg.data(), msg.size())),
-        LValue(L->intern_string("open", 4)));
+    if (count < 2 || args[1].type != String)
+        throw_runtime_error("bad argument #2 to 'loadlib' (string expected)");
+    std::string path(args[0].as_string(), args[0].string_len());
+    std::string sym(args[1].as_string(), args[1].string_len());
+    void *lib = clx_dl_open(path);
+    if (!lib)
+        return pkg_error(L, clx_dl_error(path), "open");
+    std::string abi_error = clx_module_abi_error(lib, path);
+    if (!abi_error.empty()) {
+        clx_dl_close(lib);
+        return pkg_error(L, abi_error, "init");
+    }
+    void *fn = clx_dl_sym(lib, sym.c_str());
+    if (!fn) {
+        clx_dl_close(lib);
+        return pkg_error(L, path + ": no symbol " + sym, "init");
+    }
+    return MultiValue(make_dl_loader(L, fn));
 }
 
 //------------------ pack_require: implements Lua's require() by iterating package.searchers
@@ -205,9 +322,14 @@ static MultiValue pack_require(LState *L, const LValue *args, size_t count) {
     LValue loaded_ptr = pack->gettable(loaded_key);
     if (loaded_ptr.type != Table)
         throw_runtime_error("'package.loaded' is not a table");
-    LTable *loaded = static_cast<LTable *>(loaded_ptr.as_pointer());
+    //------------------ keep both tables and the module key rooted: searchers and loaders may replace package fields and collect garbage while require still uses them
+    LValue pkg_roots[3];
+    pkg_roots[0] = loaded_ptr;
+    RootRange pkg_root(L, pkg_roots, 3);
+    LTable *loaded = static_cast<LTable *>(pkg_roots[0].as_pointer());
 
     LValue mod_key = LValue(L->intern_string(modname));
+    pkg_roots[2] = mod_key;
     LValue already_loaded = loaded->gettable(mod_key);
     //------------------ stock treats a false entry as "not loaded" and runs the module again
     if (already_loaded.type != Nil && already_loaded.as_bool()) {
@@ -217,7 +339,8 @@ static MultiValue pack_require(LState *L, const LValue *args, size_t count) {
     LValue searchers = pack->gettable(LValue(L->intern_string("searchers")));
     if (searchers.type != Table)
         throw LRuntimeException(LValue(L->intern_string("'package.searchers' must be a table")));
-    LTable *searchers_tbl = static_cast<LTable *>(searchers.as_pointer());
+    pkg_roots[1] = searchers;
+    LTable *searchers_tbl = static_cast<LTable *>(pkg_roots[1].as_pointer());
 
     std::string msgs;
     for (int64_t i = 1;; ++i) {
@@ -248,7 +371,7 @@ static MultiValue pack_require(LState *L, const LValue *args, size_t count) {
             MultiValue mod;
             try {
                 static constexpr CallSite loader_fn_site = { __FILE__, __LINE__, false, false };
-                mod = call_function(L, loader_fn, call_args, 2, &loader_fn_site);
+                mod = call_function_rooted(L, loader_fn, call_args, 2, &loader_fn_site);
             } catch (...) {
                 L->_G = saved_G;
                 throw;

@@ -12,15 +12,18 @@
 #include <array>
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -29,6 +32,7 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
+#include "builtins.h"
 #include "codegen/codegen.h"
 #include "optimizer/optimizer.h"
 #include "syntax/parser.h"
@@ -63,10 +67,11 @@ static std::string std_module_archive(const std::string &m, bool size_mode, bool
 
 static bool dynamic_loading_enabled = false;
 
-//------------------ ENUM: BuildMode - output mode (executable binary, object file, or static library)
+//------------------ ENUM: BuildMode - output mode (executable binary, object file, static library, or loadable module)
 enum class BuildMode { Executable,
     Object,
-    Static };
+    Static,
+    Shared };
 
 //------------------ STRUCT: Compiler - holds C++ compiler name and command
 struct Compiler {
@@ -261,6 +266,133 @@ std::string execute(const std::string& cmd, int& out_code)
     return result;
 }
 
+//------------------ cache_root: directory that keeps built programs between runs
+static fs::path cache_root()
+{
+    if (const char *d = std::getenv("CLX_CACHE_DIR"); d && *d)
+        return fs::path(d);
+#ifdef _WIN32
+    if (const char *d = std::getenv("LOCALAPPDATA"); d && *d)
+        return fs::path(d) / "clx" / "cache";
+#else
+    if (const char *d = std::getenv("XDG_CACHE_HOME"); d && *d)
+        return fs::path(d) / "clx";
+    if (const char *h = std::getenv("HOME"); h && *h)
+        return fs::path(h) / ".cache" / "clx";
+#endif
+    return fs::temp_directory_path() / "clx-cache";
+}
+
+//------------------ cache_enabled: CLX_NO_CACHE turns the build cache off
+static bool cache_enabled()
+{
+    const char *off = std::getenv("CLX_NO_CACHE");
+    return !(off && *off && std::string(off) != "0");
+}
+
+//------------------ fnv1a: 64-bit content hash used for cache keys
+static uint64_t fnv1a(const std::string &s, uint64_t seed)
+{
+    uint64_t h = seed;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+//------------------ cache_key_of: 128-bit hex key for one material string
+static std::string cache_key_of(const std::string &material)
+{
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+        static_cast<unsigned long long>(fnv1a(material, 1469598103934665603ULL)),
+        static_cast<unsigned long long>(fnv1a(material, 1099511628211ULL)));
+    return buf;
+}
+
+static void append_file_stamp(std::string &out, const fs::path &p);
+
+//------------------ append_vm_stamp: the --dynamic bridge archive, so a rebuilt VM archive reruns the build
+static void append_vm_stamp(std::string &out, const fs::path &build_root, const std::vector<fs::path> &mod_search_dirs,
+    const std::vector<fs::path> &lib_roots)
+{
+    const char *names[2] = { "libclx_lua.a", "clx_lua.lib" };
+    std::vector<fs::path> dirs;
+    dirs.push_back(build_root / "build" / "clx_lua");
+    dirs.push_back(build_root / "lib");
+    for (const auto &d : mod_search_dirs)
+        dirs.push_back(d);
+    for (const auto &r : lib_roots) {
+        dirs.push_back(r);
+        dirs.push_back(r / "clx");
+    }
+    std::error_code ec;
+    for (const auto &d : dirs) {
+        for (const char *n : names) {
+            fs::path p = d / n;
+            if (fs::exists(p, ec)) {
+                append_file_stamp(out, p);
+                return;
+            }
+        }
+    }
+}
+
+//------------------ append_file_stamp: size and mtime of one file, so a changed toolchain misses the cache
+static void append_file_stamp(std::string &out, const fs::path &p)
+{
+    std::error_code ec;
+    auto size = fs::file_size(p, ec);
+    if (ec)
+        return;
+    auto stamp = fs::last_write_time(p, ec);
+    if (ec)
+        return;
+    out += p.string();
+    out += ":";
+    out += std::to_string(static_cast<unsigned long long>(size));
+    out += ":";
+    out += std::to_string(static_cast<long long>(stamp.time_since_epoch().count()));
+    out += "\n";
+}
+
+//------------------ read_text_file: whole file as text, empty when it cannot be read
+static std::string read_text_file(const fs::path &p)
+{
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+//------------------ cache_fetch: copy the cached artifact when its stamp is unchanged
+static bool cache_fetch(const std::string &key, const fs::path &target, const std::string &stamp)
+{
+    std::error_code ec;
+    fs::path dir = cache_root() / key;
+    if (read_text_file(dir / "stamp") != stamp)
+        return false;
+    fs::path artifact = dir / "artifact";
+    if (!fs::exists(artifact, ec))
+        return false;
+    fs::copy_file(artifact, target, fs::copy_options::overwrite_existing, ec);
+    return !ec;
+}
+
+//------------------ cache_store: keep a successful artifact for the next run
+static void cache_store(const std::string &key, const fs::path &artifact, const std::string &stamp)
+{
+    std::error_code ec;
+    fs::path dir = cache_root() / key;
+    fs::create_directories(dir, ec);
+    if (ec)
+        return;
+    fs::copy_file(artifact, dir / "artifact", fs::copy_options::overwrite_existing, ec);
+    if (ec)
+        return;
+    std::ofstream meta(dir / "stamp", std::ios::binary | std::ios::trunc);
+    meta << stamp;
+}
+
 #ifdef _WIN32
 //------------------ CLX: find_on_path - true if exe_name exists in one of the PATH directories
 static bool find_on_path(const char* exe_name)
@@ -360,6 +492,7 @@ void print_help()
               << "  --executable          Build executable (default)\n"
               << "  --object              Compile to object file (.o/.obj)\n"
               << "  --static              Compile to static library (.a/.lib)\n"
+              << "  --shared              Compile one .lua file to a loadable module (.so/.dll)\n"
               << "  --debug               Enable debug symbols\n"
               << "  --size                Optimize for size (default)\n"
               << "  --fast                Optimize for speed\n"
@@ -450,6 +583,8 @@ int main(int argc, char* argv[])
             mode = BuildMode::Object;
         } else if (arg == "--static") {
             mode = BuildMode::Static;
+        } else if (arg == "--shared") {
+            mode = BuildMode::Shared;
         } else if (arg == "--executable") {
             mode = BuildMode::Executable;
         } else if (arg == "--debug") {
@@ -479,6 +614,21 @@ int main(int argc, char* argv[])
     if (input_files.empty()) {
         std::cerr << "Error: No input file specified.\n";
         return 1;
+    }
+
+    if (mode == BuildMode::Shared) {
+        if (input_files.size() != 1) {
+            std::cerr << "Error: --shared builds one module; pass exactly one .lua file.\n";
+            return 1;
+        }
+        if (fs::path(input_files[0]).extension() != ".lua") {
+            std::cerr << "Error: --shared builds a Lua module; the input must be a .lua file.\n";
+            return 1;
+        }
+        if (!precompiled_modules.empty()) {
+            std::cerr << "Error: --modules cannot go into a shared module; link them into the program instead.\n";
+            return 1;
+        }
     }
 
     Compiler cc = get_compiler();
@@ -559,7 +709,11 @@ int main(int argc, char* argv[])
         opt_flags = (cc.name == "GNU")
             ? "-O1 -foptimize-sibling-calls -fno-inline-functions -fvisibility=hidden"
             : "-Os -fno-inline-functions -fvisibility=hidden";
-        msvc_opt_flags = "/O1 /Ob0" + msvc_wpo + " /GR- /MD /EHsc /GS- /fp:precise /Gw /Gy /utf-8";
+        opt_flags += " -DCLX_INLINE_HOT=inline";
+#ifndef _WIN32
+        opt_flags += " -flto=auto";
+#endif
+        msvc_opt_flags = "/O1 /Ob0" + msvc_wpo + " /GR- /MD /EHsc /GS- /fp:precise /Gw /Gy /utf-8 /DCLX_INLINE_HOT=inline";
     } else {
 #ifdef _WIN32
         opt_flags = "-O3 -fvisibility=hidden";
@@ -682,6 +836,63 @@ int main(int argc, char* argv[])
     //------------------ all_referenced_globals: unioned across input modules, driving the filtered std open sequence
     std::set<std::string> all_referenced_globals;
     bool any_dynamic_env = false;
+    //------------------ string_field_access: a field read or write can reach the string metatable
+    bool string_field_access = false;
+    //------------------ link_ast_simple: true while every AST node is supported by the lite table component
+    bool link_ast_simple = true;
+
+    //------------------ input cache: identical sources and options reuse the last successful build
+    std::string input_stamp;
+    std::string input_key;
+    fs::path cached_output = output_name;
+#ifdef _WIN32
+    if (cached_output.extension() != ".exe")
+        cached_output += ".exe";
+#endif
+    if (mode == BuildMode::Executable && !emit_cpp && cache_enabled()) {
+        input_stamp = std::string("clx ") + CLX_VERSION + "\n" + cc.name + "\n" + cc.cmd + "\n";
+        for (const auto& opt : cc_options)
+            input_stamp += "opt " + opt + "\n";
+        input_stamp += std::string("minimal ") + (minimal_active ? "1" : "0") + "\n";
+        input_stamp += std::string("dynamic ") + (dynamic_loading_enabled ? "1" : "0") + "\n";
+        input_stamp += std::string("size ") + (size_mode ? "1" : "0") + "\n";
+        input_stamp += std::string("debug ") + (debug_mode ? "1" : "0") + "\n";
+        for (const auto& m : precompiled_modules)
+            input_stamp += "mod " + m + "\n";
+        for (const auto& m : std_modules)
+            input_stamp += "std " + m + "\n";
+        for (const auto& f : input_files) {
+            input_stamp += "file " + f + "\n";
+            input_stamp += read_text_file(f);
+            input_stamp += "\n";
+        }
+        std::error_code ec;
+        for (const auto& root : lib_roots) {
+            if (!fs::is_directory(root, ec))
+                continue;
+            for (const auto& e : fs::directory_iterator(root, ec)) {
+                std::string n = e.path().filename().string();
+                if (e.is_regular_file() && n.rfind("libclx", 0) == 0)
+                    append_file_stamp(input_stamp, e.path());
+            }
+        }
+        for (const auto& kv : module_archives)
+            if (!kv.second.empty())
+                append_file_stamp(input_stamp, kv.second);
+        if (dynamic_loading_enabled)
+            append_vm_stamp(input_stamp, build_root, mod_search_dirs, lib_roots);
+        append_file_stamp(input_stamp, exe_dir / "clx");
+        fs::path inc_dir = build_root / "include";
+        if (fs::is_directory(inc_dir, ec)) {
+            for (const auto& e : fs::directory_iterator(inc_dir, ec)) {
+                if (e.is_regular_file() && e.path().extension() == ".h")
+                    append_file_stamp(input_stamp, e.path());
+            }
+        }
+        input_key = cache_key_of(input_stamp);
+        if (cache_fetch(input_key, cached_output, input_stamp))
+            return 0;
+    }
 
     for (const auto& input_file : input_files) {
         std::ifstream t(input_file);
@@ -729,9 +940,61 @@ int main(int argc, char* argv[])
             cpp_file = fs::temp_directory_path() / (module_name + "_tmp.cpp");
         }
 
+        for (const auto& node : ctx.nodes) {
+            switch (node.type) {
+            case clx::NodeType::TableConstructor:
+            case clx::NodeType::TableAccess:
+            case clx::NodeType::GenericForStatement:
+            case clx::NodeType::Vararg:
+            case clx::NodeType::ExternFunction:
+                link_ast_simple = false;
+                break;
+            default:
+                break;
+            }
+            if (node.type == clx::NodeType::IntrinsicCall) {
+                const char *cname = node.as.intrinsic_call.cname;
+                if (!cname || (std::strcmp(cname, "__clx_type") != 0 && std::strcmp(cname, "__clx_tostring") != 0))
+                    link_ast_simple = false;
+            }
+            if (node.type == clx::NodeType::UnaryOp && node.as.unary_op.op == static_cast<int>(clx::UnaryOp::Len))
+                link_ast_simple = false;
+            if (node.type == clx::NodeType::BinaryOp && node.as.bin_op.op == static_cast<int>(clx::BinaryOp::Concat))
+                link_ast_simple = false;
+            if (node.type == clx::NodeType::TableAccess) {
+                const auto &ta = node.as.table_access;
+                if (ta.table < ctx.nodes.size() && ta.key < ctx.nodes.size()) {
+                    const clx::ASTNode &recv = ctx.nodes[ta.table];
+                    const clx::ASTNode &key = ctx.nodes[ta.key];
+                    bool recv_is_table = false;
+                    if (recv.type == clx::NodeType::TableConstructor) {
+                        recv_is_table = true;
+                    } else if (recv.type == clx::NodeType::Identifier) {
+                        std::string_view rn(recv.as.ident.name, recv.as.ident.length);
+                        if (recv.as.ident.is_global) {
+                            if ((clx::is_std_module_name(rn) && rn != "base") || rn == "arg")
+                                recv_is_table = true;
+                        } else if (analysis.table_typed_locals.count(rn) > 0) {
+                            recv_is_table = true;
+                        }
+                    }
+                    if (!recv_is_table) {
+                        if (key.type == clx::NodeType::String) {
+                            std::string_view kn(key.as.string.text, key.as.string.length);
+                            if (clx::builtin_lookup("string", kn) != nullptr)
+                                string_field_access = true;
+                        } else if (key.type != clx::NodeType::Integer && key.type != clx::NodeType::Number
+                            && key.type != clx::NodeType::TrueLiteral && key.type != clx::NodeType::FalseLiteral
+                            && key.type != clx::NodeType::NilLiteral) {
+                            string_field_access = true;
+                        }
+                    }
+                }
+            }
+        }
         clx::CodeEmitter emitter(ctx, cpp_file.string().c_str(), analysis);
         try {
-            emitter.emit(root, module_name);
+            emitter.emit(root, module_name, mode == BuildMode::Shared);
         } catch (const std::exception& e) {
             std::cerr << e.what() << "\n";
             return 1;
@@ -741,6 +1004,42 @@ int main(int argc, char* argv[])
         any_dynamic_env = any_dynamic_env || analysis.uses_dynamic_env;
         cpp_files.push_back(cpp_file.string());
     }
+
+    //------------------ adaptive runtime linking: choose link-level runtime components from all input scripts. every executable build mode selects only the components the scripts need (tiny environment table + no-GC stubs + main-thread object).
+    bool startup_full_open = !precompiled_modules.empty() || dynamic_loading_enabled || any_dynamic_env
+        || all_referenced_globals.count("require") > 0 || all_referenced_globals.count("package") > 0;
+    bool link_globals_full = any_dynamic_env;
+    bool link_globals_coroutine = all_referenced_globals.count("coroutine") > 0;
+    {
+        static const char* kFullProfileGlobals[] = {
+            "require", "package", "collectgarbage", "setmetatable", "getmetatable",
+            "rawequal", "rawget", "rawset", "rawlen", "pcall", "xpcall", "select",
+            "next", "pairs", "ipairs", "load", "loadstring", "loadfile", "dofile",
+            "getfenv", "setfenv", "_G", "_ENV", "arg",
+            "string", "table", "math", "io", "os", "utf8", "coroutine", "debug", nullptr
+        };
+        for (const auto& g : all_referenced_globals) {
+            for (const char** bad = kFullProfileGlobals; *bad; ++bad) {
+                if (g == *bad) {
+                    link_globals_full = true;
+                    break;
+                }
+            }
+        }
+    }
+    bool link_std_coroutine = std::find(std_modules.begin(), std_modules.end(), "coroutine") != std_modules.end();
+    bool adaptive_link = mode == BuildMode::Executable;
+    bool link_full_tables = !link_ast_simple || link_globals_full
+        || !std_modules.empty() || !precompiled_modules.empty() || dynamic_loading_enabled;
+    bool link_full_coroutine = link_globals_coroutine || link_std_coroutine
+        || !precompiled_modules.empty() || dynamic_loading_enabled
+        || (!minimal_active && startup_full_open);
+    //------------------ lite GC is always paired with lite tables: the tiny table has no GC support
+    bool use_lite_tables = adaptive_link && !link_full_tables;
+    bool use_lite_threads = adaptive_link && !link_full_coroutine;
+    //------------------ exported symbols are needed only when the program can load code at runtime or runs under the debugger
+    bool export_dynamic = startup_full_open || debug_mode || all_referenced_globals.count("loadlib") > 0;
+
     if (mode == BuildMode::Executable) {
         std::string main_module = fs::path(input_files[0]).stem().string();
         std::ofstream appender(cpp_files[0], std::ios::app);
@@ -777,8 +1076,7 @@ int main(int argc, char* argv[])
         static const char* kBaseFns[] = { "print", "require", "error", "assert", "tostring", "tonumber",
             "rawequal", "rawget", "rawset", "rawlen", "setmetatable", "getmetatable", "collectgarbage",
             "type", "pcall", "xpcall", "warn", "next", "pairs", "ipairs", "select", nullptr };
-        bool need_full = !precompiled_modules.empty() || dynamic_loading_enabled || any_dynamic_env
-            || all_referenced_globals.count("require") || all_referenced_globals.count("package");
+        bool need_full = startup_full_open;
         std::set<std::string> need_base;
         if (!need_full) {
             for (const char** f = kBaseFns; *f; ++f) {
@@ -788,22 +1086,49 @@ int main(int argc, char* argv[])
             if (need_base.count("pairs"))
                 need_base.insert("next");
         }
+        //------------------ arg table: built only when some code can observe the global "arg"
+        static const char* kArgPeek[] = { "arg", "_G", "_ENV", "getfenv", "setfenv", "load", "loadstring",
+            "loadfile", "dofile", "require", "debug", nullptr };
+        bool need_arg = any_dynamic_env || dynamic_loading_enabled || !precompiled_modules.empty();
+        for (const char** a = kArgPeek; *a && !need_arg; ++a)
+            need_arg = all_referenced_globals.count(*a) > 0;
+        const char* arg_args = need_arg ? "argc, argv" : "0, nullptr";
         if (need_full) {
-            appender << "    clx::LState* L = clx::open(argc, argv);\n";
+            appender << "    clx::LState* L = clx::open(" << arg_args << ");\n";
         } else {
-            appender << "    clx::LState* L = clx::open_bare(argc, argv);\n";
+            appender << "    clx::LState* L = clx::open_bare(" << arg_args << ");\n";
             for (const char** f = kBaseFns; *f; ++f) {
                 if (need_base.count(*f))
                     appender << "    clx::luastd_base_" << *f << "(L);\n";
             }
-            appender << "    { clx::LValue _g"
-                         " = clx::LValue(clx::ValueType::Table, L->_G);\n";
-            appender << "      clx::set_field(L, _g, \"_VERSION\", clx::string(L, \"Lua 5.5\")); }\n";
+            if (all_referenced_globals.count("_VERSION")) {
+                appender << "    { clx::LValue _g"
+                             " = clx::LValue(clx::ValueType::Table, L->_G);\n";
+                appender << "      clx::set_field(L, _g, \"_VERSION\", clx::string(L, \"Lua 5.5\")); }\n";
+            }
         }
 
-        if (!minimal_active)
-            appender << "    clx::openlibs(L);\n";
-        else {
+        if (!minimal_active) {
+            if (need_full) {
+                appender << "    clx::openlibs(L);\n";
+            } else {
+                //------------------ filtered std startup: open only the libraries this program can reach the string library/metatable is needed only for string globals, metatable inspection, or string field access
+                bool need_string = string_field_access;
+                static const char *const kStringLibraryGlobals[] = { "string", "getmetatable", "debug", "_G", "_ENV",
+                    "getfenv", "setfenv", "load", "loadstring", "loadfile", "dofile", nullptr };
+                for (const char *const *g = kStringLibraryGlobals; *g && !need_string; ++g)
+                    need_string = all_referenced_globals.count(*g) > 0;
+                if (!need_string)
+                    need_string = std::find(std_modules.begin(), std_modules.end(), "string") != std_modules.end();
+                if (need_string)
+                    appender << "    clx::luastd_string(L);\n";
+                static const char* kStdLibs[] = { "table", "math", "io", "os", "utf8", "coroutine", "debug", nullptr };
+                for (const char** lib = kStdLibs; *lib; ++lib) {
+                    if (all_referenced_globals.count(*lib))
+                        appender << "    clx::luastd_" << *lib << "(L);\n";
+                }
+            }
+        } else {
             for (auto &m : std_modules) {
                 if (m != "base" && m != "package")
                     appender << "    clx::luastd_" << m << "(L);\n";
@@ -849,11 +1174,11 @@ int main(int argc, char* argv[])
         appender << "        luaopen_" << main_module << "(L);\n";
 
         appender << "    } catch (const clx::LRuntimeException& e) {\n";
-        appender << "        std::cerr << e.what() << \"\\n\";\n";
+        appender << "        std::fprintf(stderr, \"%s\\n\", e.what());\n";
         appender << "        clx::close(L);\n";
         appender << "        return 1;\n";
         appender << "    } catch (const std::exception& e) {\n";
-        appender << "        std::cerr << \"C++ Fatal Error: \" << e.what() << \"\\n\";\n";
+        appender << "        std::fprintf(stderr, \"C++ Fatal Error: %s\\n\", e.what());\n";
         appender << "        clx::close(L);\n";
         appender << "        return 1;\n";
         appender << "    }\n";
@@ -919,10 +1244,6 @@ int main(int argc, char* argv[])
             if (fs::exists(lib_path))
                 found = true;
         }
-        if (found)
-            lib_link = " \"" + lib_path.string() + "\"";
-        else
-            lib_link = msvc_dialect ? " \"clx.lib\"" : (size_mode ? " -lclx_size" : " -lclx");
         runtime_lib_dir = found ? lib_path.parent_path().string() : std::string();
 #else
         std::string lib_file = size_mode ? "libclx_size.a" : "libclx.a";
@@ -934,12 +1255,58 @@ int main(int argc, char* argv[])
             }
         }
         runtime_lib_dir = lib_dir;
-#ifdef __APPLE__
-        lib_link = lib_dir.empty() ? (size_mode ? " -lclx_size" : " -lclx")
-                                   : " -L " + lib_dir + (size_mode ? " -lclx_size" : " -lclx");
-#else
-        lib_link = lib_dir.empty() ? " -l:" + lib_file : " -L " + lib_dir + " -l:" + lib_file;
 #endif
+        //------------------ lite objects go before the core archive, so the linker picks them first
+        std::string lite_objs;
+        auto find_lite_obj = [&](const std::string &name) -> fs::path {
+            std::vector<fs::path> dirs;
+            if (!runtime_lib_dir.empty()) {
+                dirs.push_back(fs::path(runtime_lib_dir) / "clx");
+                dirs.push_back(fs::path(runtime_lib_dir));
+            }
+            for (const auto &root : lib_roots) {
+                dirs.push_back(root / "clx");
+                dirs.push_back(root);
+            }
+            for (const auto &d : dirs) {
+                fs::path cand = d / name;
+                if (fs::exists(cand))
+                    return cand;
+            }
+            return fs::path();
+        };
+        const std::string suffix = size_mode ? "_size" : "";
+#ifdef _WIN32
+        const std::string lite_prefix = "clx_link_";
+        const std::string lite_ext = ".obj";
+#else
+        const std::string lite_prefix = "libclx_link_";
+        const std::string lite_ext = ".o";
+#endif
+        auto lite_path = [&](const char *name) {
+            return find_lite_obj(lite_prefix + name + suffix + lite_ext);
+        };
+        if (use_lite_tables) {
+            fs::path p1 = lite_path("tables");
+            fs::path p2 = lite_path("gc");
+            if (!p1.empty() && !p2.empty())
+                lite_objs = " \"" + p1.string() + "\" \"" + p2.string() + "\"";
+        }
+        if (use_lite_threads) {
+            fs::path p = lite_path("threads");
+            if (!p.empty())
+                lite_objs += " \"" + p.string() + "\"";
+        }
+#ifdef _WIN32
+        if (found)
+            lib_link = lite_objs + " \"" + lib_path.string() + "\"";
+        else
+            lib_link = msvc_dialect ? " \"clx.lib\"" : (size_mode ? " -lclx_size" : " -lclx");
+#elif defined(__APPLE__)
+        lib_link = lite_objs + (lib_dir.empty() ? (size_mode ? " -lclx_size" : " -lclx")
+                                   : " -L " + lib_dir + (size_mode ? " -lclx_size" : " -lclx"));
+#else
+        lib_link = lite_objs + (lib_dir.empty() ? " -l:" + lib_file : " -L " + lib_dir + " -l:" + lib_file);
 #endif
     }
 
@@ -1024,6 +1391,8 @@ int main(int argc, char* argv[])
     for (const auto& f : cpp_files) {
         all_cpp_files += "\"" + f + "\" ";
     }
+    //------------------ cpp_inputs_len: how much of all_cpp_files is generated source, so the module archives after it stay
+    size_t cpp_inputs_len = all_cpp_files.size();
 
     std::string obj_files;
     for (const auto& f : cpp_files) {
@@ -1175,6 +1544,13 @@ int main(int argc, char* argv[])
             cmd = cc.cmd + " /nologo /c " + msvc_opt_flags + msvc_dce_cl + " /std:c++20" + include_opt + " "
                 + all_cpp_files + cc_compile_str + fo_arg + " && " + librarian + " /nologo /OUT:\"" + lib_out
                 + "\" " + msvc_obj_files;
+        } else if (mode == BuildMode::Shared) {
+            //------------------ a DLL carries its own runtime copy, so the host needs no exported symbols
+            std::string dll_name = output_name;
+            if (!(dll_name.size() >= 4 && dll_name.compare(dll_name.size() - 4, 4, ".dll") == 0))
+                dll_name += ".dll";
+            cmd = cc.cmd + " /nologo /LD /DCLX_BUILD_AS_DLL " + msvc_opt_flags + " /std:c++20" + include_opt + " "
+                + all_cpp_files + cc_compile_str + lib_link + " /Fe\"" + dll_name + "\"" + cc_link_str;
         } else {
             cmd = cc.cmd + " /nologo " + msvc_opt_flags + msvc_dce_cl + " /std:c++20" + include_opt + cc_compile_str
                 + " " + all_cpp_files + fo_arg + lib_link + fe_arg + " " + msvc_dce_link + cc_link_str + msvc_stack;
@@ -1185,7 +1561,22 @@ int main(int argc, char* argv[])
                 + " -o \""
                 + (fs::temp_directory_path() / (fs::path(input_files[0]).stem().string() + "_tmp.o")).string() + "\""
                 + cc_options_str;
-        else if (mode == BuildMode::Static) {
+        else if (mode == BuildMode::Shared) {
+            //------------------ one module as a loadable library; the running program supplies the runtime symbols
+            std::string lib_name = output_name;
+            bool has_ext = (lib_name.size() >= 3 && lib_name.compare(lib_name.size() - 3, 3, ".so") == 0)
+                || (lib_name.size() >= 6 && lib_name.compare(lib_name.size() - 6, 6, ".dylib") == 0)
+                || (lib_name.size() >= 4 && lib_name.compare(lib_name.size() - 4, 4, ".dll") == 0);
+            if (!has_ext)
+                lib_name += ".so";
+#ifdef __APPLE__
+            std::string shared_flag = " -dynamiclib -fPIC -Wl,-undefined,dynamic_lookup";
+#else
+            std::string shared_flag = " -shared -fPIC";
+#endif
+            cmd = cc.cmd + shared_flag + " " + opt_flags + " -std=c++20" + include_opt + " "
+                + all_cpp_files + cc_options_str + " -o " + lib_name;
+        } else if (mode == BuildMode::Static) {
             std::string ext = ".a";
             if (output_name.size() >= ext.size()
                 && output_name.compare(output_name.size() - ext.size(), ext.size(), ext) == 0)
@@ -1212,7 +1603,7 @@ int main(int argc, char* argv[])
                 + cc_options_str + lib_link + gcc_dce_link + gcc_strip_link + " -o " + output_name;
 #else
 
-                + cc_options_str + lib_link + " -rdynamic" + gcc_dce_link + gcc_strip_link + " -o " + output_name;
+                + cc_options_str + lib_link + (export_dynamic ? " -rdynamic" : "") + gcc_dce_link + gcc_strip_link + " -o " + output_name;
 #endif
 #endif
         }
@@ -1222,7 +1613,92 @@ int main(int argc, char* argv[])
 #endif
 
     int exit_code = 0;
-    std::string output = execute(cmd, exit_code);
+    std::string output;
+    {
+        //------------------ incremental build: each generated module becomes a cached object, and only a changed module compiles
+        bool split_build = mode == BuildMode::Executable && !cpp_files.empty() && cache_enabled();
+        if (split_build) {
+            std::string prefix;
+            if (msvc_dialect)
+                prefix = cc.cmd + " /nologo /c " + msvc_opt_flags + msvc_dce_cl + " /std:c++20" + include_opt + cc_compile_str;
+            else
+                prefix = cc.cmd + " -c " + opt_flags + gcc_dce_cl + " -std=c++20" + include_opt + cc_options_str;
+            std::string tool;
+            std::error_code ec;
+            for (const auto &e : fs::directory_iterator(include_dir, ec)) {
+                if (e.is_regular_file() && e.path().extension() == ".h")
+                    append_file_stamp(tool, e.path());
+            }
+            if (!runtime_lib_dir.empty()) {
+                for (const auto &e : fs::directory_iterator(runtime_lib_dir, ec)) {
+                    std::string n = e.path().filename().string();
+                    if (e.is_regular_file() && n.rfind("libclx", 0) == 0)
+                        append_file_stamp(tool, e.path());
+                }
+            }
+            if (dynamic_loading_enabled)
+                append_vm_stamp(tool, build_root, mod_search_dirs, lib_roots);
+            std::string link_cmd = cmd;
+            std::string objects;
+            //------------------ split_failed: the objects or their link did not work, so the single command runs instead
+            bool split_failed = false;
+            for (const auto &f : cpp_files) {
+                std::string material = "clx " + std::string(CLX_VERSION) + "\n" + cc.cmd + "\n" + prefix + "\n" + tool
+                    + read_text_file(f);
+                std::string key = cache_key_of(material);
+                fs::path dir = cache_root() / key;
+                fs::path obj = dir / (msvc_dialect ? "artifact.obj" : "artifact");
+                if (read_text_file(dir / "stamp") != material || !fs::exists(obj, ec)) {
+                    fs::create_directories(dir, ec);
+                    std::string one = msvc_dialect
+                        ? prefix + " /Fo\"" + obj.string() + "\" \"" + f + "\""
+                        : prefix + " \"" + f + "\" -o \"" + obj.string() + "\"";
+                    int code = 0;
+                    std::string log = execute(one, code);
+                    if (code != 0) {
+                        if (msvc_dialect) {
+                            fs::remove(obj, ec);
+                            fs::remove(dir / "stamp", ec);
+                            split_failed = true;
+                            break;
+                        }
+                        std::cerr << (log.empty() ? std::string("clx: C++ compilation failed\n") : log + "\n");
+                        exit_code = code;
+                        break;
+                    }
+                    std::ofstream meta(dir / "stamp", std::ios::binary | std::ios::trunc);
+                    meta << material;
+                }
+                if (msvc_dialect) {
+                    objects += "\"" + obj.string() + "\" ";
+                } else {
+                    std::string quoted = "\"" + f + "\" ";
+                    size_t at = link_cmd.find(quoted);
+                    if (at != std::string::npos)
+                        link_cmd.replace(at, quoted.size(), "\"" + obj.string() + "\" ");
+                }
+            }
+            if (msvc_dialect && exit_code == 0 && !split_failed) {
+                //------------------ link the cached objects with the one-shot command's libraries and link flags
+                std::string fe_arg = " /Fe\"" + cached_output.string() + "\"";
+                link_cmd = cc.cmd + " /nologo " + msvc_opt_flags + msvc_dce_cl + " /std:c++20" + include_opt + cc_compile_str
+                    + " " + objects + all_cpp_files.substr(cpp_inputs_len) + lib_link + fe_arg + " " + msvc_dce_link
+                    + cc_link_str + msvc_stack;
+            }
+            if (split_failed) {
+                output = execute(cmd, exit_code);
+            } else if (exit_code == 0) {
+                output = execute(link_cmd, exit_code);
+                if (msvc_dialect && exit_code != 0)
+                    output = execute(cmd, exit_code);
+            }
+        } else {
+            output = execute(cmd, exit_code);
+        }
+    }
+
+    if (exit_code == 0 && mode == BuildMode::Executable && !input_key.empty())
+        cache_store(input_key, cached_output, input_stamp);
 
     if (exit_code != 0) {
         if (!output.empty())

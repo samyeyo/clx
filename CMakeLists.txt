@@ -17,6 +17,14 @@ if(MINGW)
     set(CLX_LTO_FLAG "")
 endif()
 
+# GCC 16 on MinGW drops the C4 std::string move constructor with -Os in C++20
+# mode (GCC PR 125359), so the -Os runtime archives fail to link. Disabling
+# ctor/dtor clonation is the upstream workaround and is harmless on older GCC.
+set(CLX_MINGW_DECLONE_FLAG "")
+if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(CLX_MINGW_DECLONE_FLAG "-fno-declone-ctor-dtor")
+endif()
+
 set(MI_BUILD_SHARED OFF CACHE INTERNAL "")
 set(MI_BUILD_STATIC OFF CACHE INTERNAL "")
 set(MI_BUILD_OBJECT ON CACHE INTERNAL "")
@@ -161,6 +169,32 @@ if(WIN32)
     set_target_properties(clx_static_size PROPERTIES OUTPUT_NAME "clx_size")
     endif()
 
+#──────────────── Link-selected runtime components (libclx_link_*.o): the driver links these
+#──────────────── before the core archive when a program does not need full GC/tables/coroutines.
+set(CLX_LINK_OBJ_TARGETS "")
+foreach(_comp tables gc threads)
+    foreach(variant "" "_size")
+        set(_tgt clxlink_${_comp}${variant})
+        add_library(${_tgt} OBJECT src/runtime/link_${_comp}.cpp)
+        target_include_directories(${_tgt} BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        if(WIN32)
+            set(_dest "${CMAKE_CURRENT_SOURCE_DIR}/lib/clx/clx_link_${_comp}${variant}.obj")
+            set(_dest_dir "${CMAKE_CURRENT_SOURCE_DIR}/lib/clx")
+            set_target_properties(${_tgt} PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+        else()
+            set(_dest "${CMAKE_CURRENT_BINARY_DIR}/libclx_link_${_comp}${variant}.o")
+            set(_dest_dir "${CMAKE_CURRENT_BINARY_DIR}")
+        endif()
+        add_custom_target(${_tgt}_copy ALL
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${_dest_dir}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_OBJECTS:${_tgt}>" "${_dest}"
+            VERBATIM)
+        add_dependencies(${_tgt}_copy ${_tgt})
+        install(FILES "${_dest}" DESTINATION ${CMAKE_INSTALL_LIBDIR}/clx OPTIONAL)
+        list(APPEND CLX_LINK_OBJ_TARGETS ${_tgt}_copy)
+    endforeach()
+endforeach()
+
 #──────────────── Std module archives (libclx_<name>.a + libclx_<name>_size.a)
 set(CLX_MOD_FAST_TARGETS "")
 set(CLX_MOD_SIZE_TARGETS "")
@@ -284,6 +318,9 @@ set(SOURCES
 add_executable(clx ${SOURCES})
 target_include_directories(clx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(clx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(CLX_LINK_OBJ_TARGETS)
+    add_dependencies(clx ${CLX_LINK_OBJ_TARGETS})
+endif()
 
 # clang-cl drives MSVC-style command lines, so it needs its own dialect name for the runtime driver.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MSVC)
@@ -298,9 +335,7 @@ target_compile_definitions(clx PRIVATE
     CLX_DEFAULT_CXX_NAME="${CLX_CXX_NAME}"
     CLX_INSTALL_PREFIX="${CMAKE_INSTALL_PREFIX}"
     CLX_INSTALL_LIBDIR="${CMAKE_INSTALL_LIBDIR}"
-    CLX_INSTALL_BINDIR="${CMAKE_INSTALL_BINDIR}"
     CLX_INSTALL_INCLUDEDIR="${CMAKE_INSTALL_INCLUDEDIR}"
-    CLX_ARCH="${CLX_ARCH}"
     CLX_ARCH_GCC_FLAG="${CLX_ARCH_GCC_FLAG}"
     CLX_ARCH_MSVC_FLAG="${CLX_ARCH_MSVC_FLAG}"
 )
@@ -314,15 +349,15 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT MSVC)
     if(ARCH_IS_X86)
         target_compile_options(clx PRIVATE $<$<CONFIG:Release>:-O3;${CLX_LTO_FLAG};-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
         target_compile_options(clx_static PRIVATE $<$<CONFIG:Release>:-O3;${CLX_LTO_FLAG};-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
-        target_compile_options(clx_static_size PRIVATE $<$<CONFIG:Release>:-Os;${CLX_LTO_FLAG};-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
+        target_compile_options(clx_static_size PRIVATE $<$<CONFIG:Release>:-Os;${CLX_LTO_FLAG};-fno-math-errno;${CLX_ARCH_GCC_FLAG};${CLX_MINGW_DECLONE_FLAG}>)
         target_compile_options(clx_capi PRIVATE $<$<CONFIG:Release>:-O3;${CLX_LTO_FLAG};-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
-        target_compile_options(clx_capi_size PRIVATE $<$<CONFIG:Release>:-Os;${CLX_LTO_FLAG};-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
+        target_compile_options(clx_capi_size PRIVATE $<$<CONFIG:Release>:-Os;${CLX_LTO_FLAG};-fno-math-errno;${CLX_ARCH_GCC_FLAG};${CLX_MINGW_DECLONE_FLAG}>)
     elseif(ARCH_IS_ARM)
         target_compile_options(clx PRIVATE $<$<CONFIG:Release>:-O3;${CLX_LTO_FLAG};-fstrict-aliasing;-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
         target_compile_options(clx_static PRIVATE $<$<CONFIG:Release>:-O3;${CLX_LTO_FLAG};-fstrict-aliasing;-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
-        target_compile_options(clx_static_size PRIVATE $<$<CONFIG:Release>:-Os;${CLX_LTO_FLAG};-fstrict-aliasing;-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
+        target_compile_options(clx_static_size PRIVATE $<$<CONFIG:Release>:-Os;${CLX_LTO_FLAG};-fstrict-aliasing;-fno-math-errno;${CLX_ARCH_GCC_FLAG};${CLX_MINGW_DECLONE_FLAG}>)
         target_compile_options(clx_capi PRIVATE $<$<CONFIG:Release>:-O3;${CLX_LTO_FLAG};-fstrict-aliasing;-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
-        target_compile_options(clx_capi_size PRIVATE $<$<CONFIG:Release>:-Os;${CLX_LTO_FLAG};-fstrict-aliasing;-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
+        target_compile_options(clx_capi_size PRIVATE $<$<CONFIG:Release>:-Os;${CLX_LTO_FLAG};-fstrict-aliasing;-fno-math-errno;${CLX_ARCH_GCC_FLAG};${CLX_MINGW_DECLONE_FLAG}>)
     endif()
 elseif(MSVC)
     string(APPEND CMAKE_CXX_FLAGS " /D_CRT_SECURE_NO_WARNINGS /utf-8")
@@ -361,14 +396,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT MSVC)
             target_compile_options(${_m} PRIVATE $<$<CONFIG:Release>:-O3;${CLX_LTO_FLAG};-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
         endforeach()
         foreach(_m IN LISTS CLX_MOD_SIZE_TARGETS)
-            target_compile_options(${_m} PRIVATE $<$<CONFIG:Release>:-Os;${CLX_LTO_FLAG};-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
+            target_compile_options(${_m} PRIVATE $<$<CONFIG:Release>:-Os;${CLX_LTO_FLAG};-fno-math-errno;${CLX_ARCH_GCC_FLAG};${CLX_MINGW_DECLONE_FLAG}>)
         endforeach()
     elseif(ARCH_IS_ARM)
         foreach(_m IN LISTS CLX_MOD_FAST_TARGETS)
             target_compile_options(${_m} PRIVATE $<$<CONFIG:Release>:-O3;${CLX_LTO_FLAG};-fstrict-aliasing;-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
         endforeach()
         foreach(_m IN LISTS CLX_MOD_SIZE_TARGETS)
-            target_compile_options(${_m} PRIVATE $<$<CONFIG:Release>:-Os;${CLX_LTO_FLAG};-fstrict-aliasing;-fno-math-errno;${CLX_ARCH_GCC_FLAG}>)
+            target_compile_options(${_m} PRIVATE $<$<CONFIG:Release>:-Os;${CLX_LTO_FLAG};-fstrict-aliasing;-fno-math-errno;${CLX_ARCH_GCC_FLAG};${CLX_MINGW_DECLONE_FLAG}>)
         endforeach()
     endif()
 elseif(MSVC)
@@ -377,6 +412,18 @@ elseif(MSVC)
     endforeach()
     foreach(_m IN LISTS CLX_MOD_SIZE_TARGETS)
         target_compile_options(${_m} PRIVATE $<$<CONFIG:Release>:/O1;/Ob1;${CLX_ARCH_MSVC_FLAG};/fp:strict>)
+    endforeach()
+endif()
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT MSVC)
+    foreach(_comp tables gc threads)
+        target_compile_options(clxlink_${_comp} PRIVATE $<$<CONFIG:Release>:-O3;${CLX_LTO_FLAG};-fno-math-errno;${CLX_ARCH_GCC_FLAG};-ffunction-sections;-fdata-sections>)
+        target_compile_options(clxlink_${_comp}_size PRIVATE $<$<CONFIG:Release>:-Os;${CLX_LTO_FLAG};-fno-math-errno;${CLX_ARCH_GCC_FLAG};${CLX_MINGW_DECLONE_FLAG};-ffunction-sections;-fdata-sections>)
+    endforeach()
+elseif(MSVC)
+    foreach(_comp tables gc threads)
+        target_compile_options(clxlink_${_comp} PRIVATE $<$<CONFIG:Release>:/O2;/Ob2;${CLX_ARCH_MSVC_FLAG};/fp:strict>)
+        target_compile_options(clxlink_${_comp}_size PRIVATE $<$<CONFIG:Release>:/O1;/Ob1;${CLX_ARCH_MSVC_FLAG};/fp:strict>)
     endforeach()
 endif()
 

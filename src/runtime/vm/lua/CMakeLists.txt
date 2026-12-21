@@ -87,6 +87,11 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
         -ffunction-sections
         -fdata-sections
     )
+    if(MINGW AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        # C++ bridge sources are built with -Os too: GCC PR 125359 drops the
+        # C4 std::string move constructor in C++20 mode on MinGW.
+        target_compile_options(clx_lua PRIVATE -fno-declone-ctor-dtor)
+    endif()
 elseif(MSVC)
     target_compile_options(clx_lua PRIVATE
         /Os
