@@ -35,6 +35,7 @@
 #include "builtins.h"
 #include "codegen/codegen.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/passes.h"
 #include "syntax/parser.h"
 
 namespace fs = std::filesystem;
@@ -194,6 +195,46 @@ static ModuleLinkKind clx_scan_module_kind(const fs::path& lib, const std::strin
     if (clx_archive_has_c_symbol(data, raw))
         return ModuleLinkKind::C;
     return ModuleLinkKind::Cpp;
+}
+
+//------------------ clx_scan_globals: collect global writes and dynamic global-access hazards in one parsed TU
+static void clx_scan_globals(const clx::ASTContext &ctx, uint32_t root, std::set<std::string> &writes, bool &dynamic)
+{
+    auto cb = [&](uint32_t idx) {
+        const auto &n = ctx.nodes[idx];
+        if (n.type == clx::NodeType::Assignment) {
+            for (uint32_t i = 0; i < n.as.assign.target_count; ++i) {
+                uint32_t t = ctx.block_statements[n.as.assign.first_target + i];
+                if (t < ctx.nodes.size() && ctx.nodes[t].type == clx::NodeType::Identifier
+                    && ctx.nodes[t].as.ident.is_global)
+                    writes.insert(std::string(ctx.nodes[t].as.ident.name, ctx.nodes[t].as.ident.length));
+            }
+        } else if (n.type == clx::NodeType::GlobalDeclStatement) {
+            if (n.as.global_decl.is_wildcard)
+                dynamic = true;
+            for (uint32_t i = 0; i < n.as.global_decl.ident_count; ++i) {
+                uint32_t t = ctx.block_statements[n.as.global_decl.first_ident + i];
+                if (t < ctx.nodes.size() && ctx.nodes[t].type == clx::NodeType::Identifier)
+                    writes.insert(std::string(ctx.nodes[t].as.ident.name, ctx.nodes[t].as.ident.length));
+            }
+        } else if (n.type == clx::NodeType::Identifier && n.as.ident.is_global) {
+            std::string_view nm(n.as.ident.name, n.as.ident.length);
+            if (nm == "_G" || nm == "_ENV")
+                dynamic = true;
+        } else if (n.type == clx::NodeType::CallExpression) {
+            uint32_t t = n.as.call_expr.target;
+            while (t < ctx.nodes.size() && ctx.nodes[t].type == clx::NodeType::ParenExpression)
+                t = ctx.nodes[t].as.paren_expr.expr;
+            if (t < ctx.nodes.size() && ctx.nodes[t].type == clx::NodeType::Identifier
+                && ctx.nodes[t].as.ident.is_global) {
+                std::string_view nm(ctx.nodes[t].as.ident.name, ctx.nodes[t].as.ident.length);
+                if (nm == "rawset" || nm == "setfenv" || nm == "load" || nm == "loadstring"
+                    || nm == "loadfile" || nm == "dofile" || nm == "require")
+                    dynamic = true;
+            }
+        }
+    };
+    clx::traverse_node(ctx, root, cb);
 }
 
 //------------------ CLX: execute - runs a shell command, captures stdout, stderr and exit code
@@ -894,7 +935,33 @@ int main(int argc, char* argv[])
             return 0;
     }
 
-    for (const auto& input_file : input_files) {
+    std::vector<std::set<std::string>> per_file_global_writes(input_files.size());
+    bool globals_dynamic = !precompiled_modules.empty() || dynamic_loading_enabled;
+    if (input_files.size() > 1) {
+        for (size_t fi = 0; fi < input_files.size(); ++fi) {
+            std::ifstream t(input_files[fi]);
+            if (!t.is_open())
+                continue;
+            std::string source((std::istreambuf_iterator<char>(t)), std::istreambuf_iterator<char>());
+            if (source.size() >= 3 && (unsigned char)source[0] == 0xEF && (unsigned char)source[1] == 0xBB
+                && (unsigned char)source[2] == 0xBF) {
+                source.erase(0, 3);
+            }
+            clx::ASTContext scan_ctx;
+            clx::Parser scan_parser(source.c_str(), input_files[fi].c_str(), scan_ctx);
+            try {
+                uint32_t scan_root = scan_parser.parse();
+                clx_scan_globals(scan_ctx, scan_root, per_file_global_writes[fi], globals_dynamic);
+            } catch (const std::exception&) {
+            }
+        }
+    }
+    std::set<std::string> all_global_writes;
+    for (const auto& s : per_file_global_writes)
+        all_global_writes.insert(s.begin(), s.end());
+
+    for (size_t fi = 0; fi < input_files.size(); ++fi) {
+        const auto& input_file = input_files[fi];
         std::ifstream t(input_file);
         if (!t.is_open()) {
             std::cerr << "Error: Cannot open input file " << input_file << "\n";
@@ -923,6 +990,10 @@ int main(int argc, char* argv[])
         std::string module_name = p_input.stem().string();
 
         clx::AnalysisState analysis;
+        analysis.external_global_writes = all_global_writes;
+        for (const auto& w : per_file_global_writes[fi])
+            analysis.external_global_writes.erase(w);
+        analysis.external_globals_dynamic = globals_dynamic;
         clx::Optimizer optimizer(ctx, analysis);
         optimizer.run(ctx, root);
 
@@ -1039,6 +1110,13 @@ int main(int argc, char* argv[])
     bool use_lite_threads = adaptive_link && !link_full_coroutine;
     //------------------ exported symbols are needed only when the program can load code at runtime or runs under the debugger
     bool export_dynamic = startup_full_open || debug_mode || all_referenced_globals.count("loadlib") > 0;
+#ifdef __APPLE__
+    std::string apple_no_lto = export_dynamic ? " -fno-lto" : "";
+    std::string apple_export_flag = export_dynamic ? " -Wl,-export_dynamic" : "";
+#else
+    std::string apple_no_lto;
+    std::string apple_export_flag;
+#endif
 
     if (mode == BuildMode::Executable) {
         std::string main_module = fs::path(input_files[0]).stem().string();
@@ -1597,10 +1675,10 @@ int main(int argc, char* argv[])
                     + cc_options_str + lib_link + gcc_stack + gcc_dce_link + gcc_strip_link + " -o " + output_name
                     + ".exe";
 #else
-            cmd = cc.cmd + " " + opt_flags + gcc_dce_cl + " -std=c++20" + include_opt + " " + all_cpp_files
+            cmd = cc.cmd + " " + opt_flags + apple_no_lto + gcc_dce_cl + " -std=c++20" + include_opt + " " + all_cpp_files
 #ifdef __APPLE__
 
-                + cc_options_str + lib_link + gcc_dce_link + gcc_strip_link + " -o " + output_name;
+                + cc_options_str + apple_export_flag + lib_link + gcc_dce_link + gcc_strip_link + " -o " + output_name;
 #else
 
                 + cc_options_str + lib_link + (export_dynamic ? " -rdynamic" : "") + gcc_dce_link + gcc_strip_link + " -o " + output_name;
@@ -1622,7 +1700,8 @@ int main(int argc, char* argv[])
             if (msvc_dialect)
                 prefix = cc.cmd + " /nologo /c " + msvc_opt_flags + msvc_dce_cl + " /std:c++20" + include_opt + cc_compile_str;
             else
-                prefix = cc.cmd + " -c " + opt_flags + gcc_dce_cl + " -std=c++20" + include_opt + cc_options_str;
+                prefix = cc.cmd + " -c " + opt_flags + apple_no_lto + gcc_dce_cl + " -std=c++20" + include_opt
+                    + cc_options_str;
             std::string tool;
             std::error_code ec;
             for (const auto &e : fs::directory_iterator(include_dir, ec)) {

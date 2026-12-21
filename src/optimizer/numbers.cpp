@@ -46,23 +46,78 @@ void pass_constants_and_bounds(const ASTContext &ctx, AnalysisState &state, Pass
     }
 
     std::set<std::string_view> single_writes;
-    {
-        std::map<std::string_view, int> writes;
-        for (const auto &gn : ctx.nodes) {
-            if (gn.type == NodeType::Assignment) {
-                for (uint32_t ti = 0; ti < gn.as.assign.target_count; ++ti) {
-                    uint32_t t = ctx.block_statements[gn.as.assign.first_target + ti];
-                    if (t < ctx.nodes.size() && ctx.nodes[t].type == NodeType::Identifier
-                        && ctx.nodes[t].as.ident.is_global)
-                        writes[std::string_view(ctx.nodes[t].as.ident.name, ctx.nodes[t].as.ident.length)]++;
-                }
+    std::map<std::string_view, int> writes;
+    bool globals_dynamic_here = false;
+    for (const auto &gn : ctx.nodes) {
+        if (gn.type == NodeType::Assignment) {
+            for (uint32_t ti = 0; ti < gn.as.assign.target_count; ++ti) {
+                uint32_t t = ctx.block_statements[gn.as.assign.first_target + ti];
+                if (t < ctx.nodes.size() && ctx.nodes[t].type == NodeType::Identifier
+                    && ctx.nodes[t].as.ident.is_global)
+                    writes[std::string_view(ctx.nodes[t].as.ident.name, ctx.nodes[t].as.ident.length)]++;
+            }
+        } else if (gn.type == NodeType::GlobalDeclStatement) {
+            if (gn.as.global_decl.is_wildcard)
+                globals_dynamic_here = true;
+            for (uint32_t ti = 0; ti < gn.as.global_decl.ident_count; ++ti) {
+                uint32_t t = ctx.block_statements[gn.as.global_decl.first_ident + ti];
+                if (t < ctx.nodes.size() && ctx.nodes[t].type == NodeType::Identifier)
+                    writes[std::string_view(ctx.nodes[t].as.ident.name, ctx.nodes[t].as.ident.length)]++;
+            }
+        } else if (gn.type == NodeType::Identifier && gn.as.ident.is_global) {
+            std::string_view nm(gn.as.ident.name, gn.as.ident.length);
+            if (nm == "_G" || nm == "_ENV")
+                globals_dynamic_here = true;
+        } else if (gn.type == NodeType::CallExpression) {
+            uint32_t t = gn.as.call_expr.target;
+            while (t < ctx.nodes.size() && ctx.nodes[t].type == NodeType::ParenExpression)
+                t = ctx.nodes[t].as.paren_expr.expr;
+            if (t < ctx.nodes.size() && ctx.nodes[t].type == NodeType::Identifier
+                && ctx.nodes[t].as.ident.is_global) {
+                std::string_view nm(ctx.nodes[t].as.ident.name, ctx.nodes[t].as.ident.length);
+                if (nm == "rawset" || nm == "setfenv" || nm == "load" || nm == "loadstring"
+                    || nm == "loadfile" || nm == "dofile" || nm == "require")
+                    globals_dynamic_here = true;
             }
         }
-        for (const auto &kv : writes) {
-            if (kv.second == 1)
-                single_writes.insert(kv.first);
-        }
     }
+    for (const auto &kv : writes) {
+        if (kv.second == 1)
+            single_writes.insert(kv.first);
+    }
+    std::vector<uint32_t> node_order(ctx.nodes.size(), 0xFFFFFFFF);
+    {
+        uint32_t seq = 0;
+        auto order_cb = [&](uint32_t idx) {
+            if (node_order[idx] == 0xFFFFFFFF)
+                node_order[idx] = seq++;
+        };
+        traverse_node(ctx, root_node, order_cb);
+    }
+    auto can_fold_global = [&](std::string_view name, uint32_t stmt_idx, uint32_t target_idx) -> bool {
+        if (globals_dynamic_here || state.external_globals_dynamic)
+            return false;
+        if (state.external_global_writes.count(std::string(name)))
+            return false;
+        auto wc = writes.find(name);
+        if (wc == writes.end() || wc->second != 1)
+            return false;
+        uint32_t stmt_order = (stmt_idx < node_order.size()) ? node_order[stmt_idx] : 0xFFFFFFFF;
+        if (stmt_order == 0xFFFFFFFF)
+            return false;
+        for (uint32_t i = 0; i < ctx.nodes.size(); ++i) {
+            if (i == stmt_idx || i == target_idx)
+                continue;
+            const auto &rn = ctx.nodes[i];
+            if (rn.type != NodeType::Identifier || !rn.as.ident.is_global)
+                continue;
+            if (std::string_view(rn.as.ident.name, rn.as.ident.length) != name)
+                continue;
+            if (node_order[i] != 0xFFFFFFFF && node_order[i] < stmt_order)
+                return false;
+        }
+        return true;
+    };
 
     if (root_node < ctx.nodes.size() && ctx.nodes[root_node].type == NodeType::Block) {
         const ASTNode &root_block = ctx.nodes[root_node];
@@ -79,7 +134,8 @@ void pass_constants_and_bounds(const ASTContext &ctx, AnalysisState &state, Pass
                     bool is_int;
                     if (is_literal_number(ctx, val_idx, out_d, out_i, is_int)) {
                         std::string_view name(ctx.nodes[id_idx].as.ident.name, ctx.nodes[id_idx].as.ident.length);
-                        state.global_constants[name] = out_d;
+                        if (can_fold_global(name, stmt_idx, id_idx))
+                            state.global_constants[name] = out_d;
                     }
                 }
             } else if (stmt.type == NodeType::Assignment) {
@@ -92,7 +148,8 @@ void pass_constants_and_bounds(const ASTContext &ctx, AnalysisState &state, Pass
                         bool is_int;
                         if (is_literal_number(ctx, val_idx, out_d, out_i, is_int)) {
                             std::string_view name(ctx.nodes[t_idx].as.ident.name, ctx.nodes[t_idx].as.ident.length);
-                            state.global_constants[name] = out_d;
+                            if (can_fold_global(name, stmt_idx, t_idx))
+                                state.global_constants[name] = out_d;
                         } else if (val_idx < ctx.nodes.size()
                             && ctx.nodes[val_idx].type == NodeType::BinaryOp
                             && ctx.nodes[val_idx].as.bin_op.op == static_cast<int>(BinaryOp::Or)) {
@@ -105,7 +162,8 @@ void pass_constants_and_bounds(const ASTContext &ctx, AnalysisState &state, Pass
                                     ctx.nodes[t_idx].as.ident.name, ctx.nodes[t_idx].as.ident.length);
                                 std::string_view lname(
                                     ctx.nodes[oleft].as.ident.name, ctx.nodes[oleft].as.ident.length);
-                                if (name == lname && single_writes.count(name))
+                                if (name == lname && single_writes.count(name)
+                                    && can_fold_global(name, stmt_idx, t_idx))
                                     state.global_constants[name] = out_d;
                             }
                         }

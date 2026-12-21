@@ -1856,41 +1856,6 @@ void pass_array_safety(const ASTContext &ctx, AnalysisState &state, PassScratch 
     }
 }
 
-//------------------ write_stores_non_number: true if an assignment value statically must hold a non-number
-static bool write_stores_non_number(const ASTContext &ctx, uint32_t node_idx, int depth = 0) {
-    if (depth > 32 || node_idx == 0xFFFFFFFF || node_idx >= ctx.nodes.size())
-        return false;
-    const auto &n = ctx.nodes[node_idx];
-    switch (n.type) {
-    case NodeType::String:
-    case NodeType::TrueLiteral:
-    case NodeType::FalseLiteral:
-    case NodeType::NilLiteral:
-    case NodeType::TableConstructor:
-    case NodeType::FunctionDef:
-        return true;
-    case NodeType::ParenExpression:
-        return write_stores_non_number(ctx, n.as.paren_expr.expr, depth + 1);
-    case NodeType::UnaryOp:
-        if (n.as.unary_op.op == static_cast<int>(UnaryOp::Not))
-            return true;
-        return false;
-    case NodeType::BinaryOp: {
-        int op = n.as.bin_op.op;
-        if (op == static_cast<int>(BinaryOp::Concat) || op == static_cast<int>(BinaryOp::Eq)
-            || op == static_cast<int>(BinaryOp::Ne) || op == static_cast<int>(BinaryOp::Lt)
-            || op == static_cast<int>(BinaryOp::Le) || op == static_cast<int>(BinaryOp::Gt)
-            || op == static_cast<int>(BinaryOp::Ge))
-            return true;
-        if (op == static_cast<int>(BinaryOp::And) || op == static_cast<int>(BinaryOp::Or))
-            return write_stores_non_number(ctx, n.as.bin_op.left, depth + 1)
-                || write_stores_non_number(ctx, n.as.bin_op.right, depth + 1);
-        return false;
-    }
-    default:
-        return false;
-    }
-}
 
 //------------------ pass_table_fields: numeric table field typing and zero-index proof
 void pass_table_fields(const ASTContext &ctx, AnalysisState &state, PassScratch &sk, uint32_t root_node) {
@@ -2368,7 +2333,7 @@ void pass_table_fields(const ASTContext &ctx, AnalysisState &state, PassScratch 
                     continue;
                 uint32_t vi = (ti < node.as.assign.value_count) ? ctx.block_statements[node.as.assign.first_value + ti]
                                                                 : 0xFFFFFFFF;
-                if (vi != 0xFFFFFFFF && !write_stores_non_number(ctx, vi))
+                if (vi != 0xFFFFFFFF && yields_number(ctx, state, vi, &known_numbers))
                     continue;
                 std::string_view nm(ctx.nodes[t_tbl].as.ident.name, ctx.nodes[t_tbl].as.ident.length);
                 std::string_view fld(ctx.nodes[t_key].as.string.text, ctx.nodes[t_key].as.string.length);
@@ -2467,6 +2432,243 @@ void pass_table_fields(const ASTContext &ctx, AnalysisState &state, PassScratch 
                 }
             }
         } while (changed2);
+    }
+    //------------------ numeric table fields require a non-escaping table with only literal-key field accesses
+    {
+        std::vector<uint32_t> parent(ctx.nodes.size(), 0xFFFFFFFF);
+        std::function<void(uint32_t, uint32_t)> link = [&](uint32_t ni, uint32_t par) {
+            if (ni == 0xFFFFFFFF || ni >= ctx.nodes.size())
+                return;
+            if (par != 0xFFFFFFFF && parent[ni] == 0xFFFFFFFF)
+                parent[ni] = par;
+            const auto &n = ctx.nodes[ni];
+            auto ch = [&](uint32_t c) { link(c, ni); };
+            if (n.type == NodeType::Block) {
+                for (uint32_t i = 0; i < n.as.block.count; ++i)
+                    ch(ctx.block_statements[n.as.block.first_statement + i]);
+            } else if (n.type == NodeType::LocalDecl || n.type == NodeType::GlobalDeclStatement
+                || n.type == NodeType::Assignment) {
+                uint32_t v_count = (n.type == NodeType::LocalDecl)
+                    ? n.as.local_decl.value_count
+                    : ((n.type == NodeType::GlobalDeclStatement) ? n.as.global_decl.value_count
+                                                                 : n.as.assign.value_count);
+                uint32_t f_value = (n.type == NodeType::LocalDecl)
+                    ? n.as.local_decl.first_value
+                    : ((n.type == NodeType::GlobalDeclStatement) ? n.as.global_decl.first_value
+                                                                 : n.as.assign.first_value);
+                uint32_t id_count = (n.type == NodeType::LocalDecl)
+                    ? n.as.local_decl.ident_count
+                    : ((n.type == NodeType::GlobalDeclStatement) ? n.as.global_decl.ident_count
+                                                                 : n.as.assign.target_count);
+                uint32_t f_ident = (n.type == NodeType::LocalDecl)
+                    ? n.as.local_decl.first_ident
+                    : ((n.type == NodeType::GlobalDeclStatement) ? n.as.global_decl.first_ident
+                                                                 : n.as.assign.first_target);
+                for (uint32_t i = 0; i < id_count; ++i)
+                    ch(ctx.block_statements[f_ident + i]);
+                for (uint32_t i = 0; i < v_count; ++i)
+                    ch(ctx.block_statements[f_value + i]);
+            } else if (n.type == NodeType::BinaryOp) {
+                ch(n.as.bin_op.left);
+                ch(n.as.bin_op.right);
+            } else if (n.type == NodeType::UnaryOp) {
+                ch(n.as.unary_op.expr);
+            } else if (n.type == NodeType::CallExpression) {
+                ch(n.as.call_expr.target);
+                for (uint32_t i = 0; i < n.as.call_expr.arg_count; ++i)
+                    ch(ctx.block_statements[n.as.call_expr.first_arg + i]);
+            } else if (n.type == NodeType::IntrinsicCall) {
+                for (uint32_t i = 0; i < n.as.intrinsic_call.arg_count; ++i)
+                    ch(ctx.block_statements[n.as.intrinsic_call.first_arg + i]);
+            } else if (n.type == NodeType::IfStatement) {
+                ch(n.as.if_stmt.condition);
+                ch(n.as.if_stmt.then_block);
+                ch(n.as.if_stmt.else_block);
+            } else if (n.type == NodeType::WhileStatement) {
+                ch(n.as.while_stmt.condition);
+                ch(n.as.while_stmt.body_block);
+            } else if (n.type == NodeType::RepeatStatement) {
+                ch(n.as.repeat_stmt.body_block);
+                ch(n.as.repeat_stmt.condition);
+            } else if (n.type == NodeType::ForStatement) {
+                ch(n.as.for_stmt.start_expr);
+                ch(n.as.for_stmt.limit_expr);
+                ch(n.as.for_stmt.step_expr);
+                ch(n.as.for_stmt.body_block);
+            } else if (n.type == NodeType::GenericForStatement) {
+                for (uint32_t i = 0; i < n.as.generic_for.iter_count; ++i)
+                    ch(ctx.block_statements[n.as.generic_for.first_iter + i]);
+                ch(n.as.generic_for.body_block);
+            } else if (n.type == NodeType::DoStatement) {
+                ch(n.as.do_stmt.body_block);
+            } else if (n.type == NodeType::TableConstructor) {
+                for (uint32_t i = 0; i < n.as.table_cons.count; ++i) {
+                    ch(ctx.block_statements[n.as.table_cons.first_item + i * 2]);
+                    ch(ctx.block_statements[n.as.table_cons.first_item + i * 2 + 1]);
+                }
+            } else if (n.type == NodeType::TableAccess) {
+                ch(n.as.table_access.table);
+                ch(n.as.table_access.key);
+            } else if (n.type == NodeType::ReturnStatement) {
+                for (uint32_t i = 0; i < n.as.return_stmt.value_count; ++i)
+                    ch(ctx.block_statements[n.as.return_stmt.first_value + i]);
+            } else if (n.type == NodeType::FunctionDef) {
+                ch(n.as.func_def.body_block);
+            } else if (n.type == NodeType::ParenExpression) {
+                ch(n.as.paren_expr.expr);
+            }
+        };
+        link(root_node, 0xFFFFFFFF);
+
+        std::vector<uint8_t> decl_ident(ctx.nodes.size(), 0);
+        std::vector<uint8_t> assign_target(ctx.nodes.size(), 0);
+        std::vector<uint8_t> escape_ident(ctx.nodes.size(), 0);
+        std::map<std::pair<uint32_t, std::string_view>, int> decl_count;
+        for (uint32_t i = 0; i < ctx.nodes.size(); ++i) {
+            const auto &n = ctx.nodes[i];
+            if (n.type == NodeType::LocalDecl) {
+                for (uint32_t j = 0; j < n.as.local_decl.ident_count; ++j) {
+                    uint32_t id = ctx.block_statements[n.as.local_decl.first_ident + j];
+                    if (id < ctx.nodes.size() && ctx.nodes[id].type == NodeType::Identifier) {
+                        decl_ident[id] = 1;
+                        decl_count[{ owner_of_node(state, i),
+                            std::string_view(ctx.nodes[id].as.ident.name, ctx.nodes[id].as.ident.length) }]++;
+                    }
+                }
+            } else if (n.type == NodeType::Assignment) {
+                for (uint32_t j = 0; j < n.as.assign.target_count; ++j) {
+                    uint32_t tgt = ctx.block_statements[n.as.assign.first_target + j];
+                    if (tgt < ctx.nodes.size())
+                        assign_target[tgt] = 1;
+                }
+            } else if (n.type == NodeType::FunctionDef) {
+                for (uint32_t j = 0; j < n.as.func_def.param_count; ++j) {
+                    uint32_t pi = ctx.block_statements[n.as.func_def.first_param + j];
+                    if (pi < ctx.nodes.size() && ctx.nodes[pi].type == NodeType::Identifier)
+                        decl_ident[pi] = 1;
+                }
+            }
+        }
+        auto mark_arg_escape = [&](uint32_t arg) {
+            while (arg < ctx.nodes.size() && ctx.nodes[arg].type == NodeType::ParenExpression)
+                arg = ctx.nodes[arg].as.paren_expr.expr;
+            if (arg < ctx.nodes.size() && ctx.nodes[arg].type == NodeType::Identifier)
+                escape_ident[arg] = 1;
+        };
+        for (uint32_t i = 0; i < ctx.nodes.size(); ++i) {
+            const auto &n = ctx.nodes[i];
+            if (n.type == NodeType::CallExpression) {
+                uint32_t tgt = n.as.call_expr.target;
+                while (tgt < ctx.nodes.size() && ctx.nodes[tgt].type == NodeType::ParenExpression)
+                    tgt = ctx.nodes[tgt].as.paren_expr.expr;
+                if (tgt < ctx.nodes.size() && ctx.nodes[tgt].type == NodeType::Identifier)
+                    escape_ident[tgt] = 1;
+                for (uint32_t j = 0; j < n.as.call_expr.arg_count; ++j)
+                    mark_arg_escape(ctx.block_statements[n.as.call_expr.first_arg + j]);
+            } else if (n.type == NodeType::IntrinsicCall) {
+                for (uint32_t j = 0; j < n.as.intrinsic_call.arg_count; ++j)
+                    mark_arg_escape(ctx.block_statements[n.as.intrinsic_call.first_arg + j]);
+            }
+        }
+
+        std::vector<std::pair<uint32_t, std::string_view>> keys;
+        keys.reserve(state.numeric_table_fields.size());
+        for (const auto &kv : state.numeric_table_fields)
+            keys.push_back(kv.first);
+        for (const auto &key : keys) {
+            uint32_t owner = key.first;
+            std::string_view nm = key.second;
+            bool bad = false;
+            if (owner != 0xFFFFFFFF && owner < ctx.nodes.size()
+                && ctx.nodes[owner].type == NodeType::FunctionDef) {
+                const auto &fd = ctx.nodes[owner].as.func_def;
+                for (uint32_t p = 0; p < fd.param_count; ++p) {
+                    uint32_t pi = ctx.block_statements[fd.first_param + p];
+                    if (pi < ctx.nodes.size() && ctx.nodes[pi].type == NodeType::Identifier
+                        && std::string_view(ctx.nodes[pi].as.ident.name, ctx.nodes[pi].as.ident.length) == nm) {
+                        bad = true;
+                        break;
+                    }
+                }
+            }
+            auto dc = decl_count.find(key);
+            if (dc == decl_count.end() || dc->second != 1)
+                bad = true;
+            if (!bad) {
+                for (uint32_t i = 0; i < ctx.nodes.size(); ++i) {
+                    if (ctx.nodes[i].type != NodeType::Identifier)
+                        continue;
+                    const auto &id = ctx.nodes[i].as.ident;
+                    if (id.is_global)
+                        continue;
+                    if (std::string_view(id.name, id.length) != nm)
+                        continue;
+                    if (decl_ident[i])
+                        continue;
+                    if (assign_target[i] || id.is_captured || escape_ident[i]
+                        || owner_of_node(state, i) != owner) {
+                        bad = true;
+                        break;
+                    }
+                    uint32_t par = parent[i];
+                    if (par == 0xFFFFFFFF || par >= ctx.nodes.size()) {
+                        bad = true;
+                        break;
+                    }
+                    const auto &pn = ctx.nodes[par];
+                    if (pn.type == NodeType::TableAccess && pn.as.table_access.table == i) {
+                        uint32_t kidx = pn.as.table_access.key;
+                        if (kidx >= ctx.nodes.size() || ctx.nodes[kidx].type != NodeType::String) {
+                            bad = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    bad = true;
+                    break;
+                }
+            }
+            if (bad)
+                state.numeric_table_fields.erase(key);
+        }
+        bool fields_changed;
+        int field_guard = 100;
+        do {
+            fields_changed = false;
+            if (--field_guard <= 0)
+                break;
+            for (const auto &node : ctx.nodes) {
+                if (node.type != NodeType::Assignment)
+                    continue;
+                for (uint32_t ti = 0; ti < node.as.assign.target_count; ++ti) {
+                    uint32_t tgt = ctx.block_statements[node.as.assign.first_target + ti];
+                    if (tgt >= ctx.nodes.size() || ctx.nodes[tgt].type != NodeType::TableAccess)
+                        continue;
+                    uint32_t t_tbl = ctx.nodes[tgt].as.table_access.table;
+                    uint32_t t_key = ctx.nodes[tgt].as.table_access.key;
+                    if (t_tbl >= ctx.nodes.size() || ctx.nodes[t_tbl].type != NodeType::Identifier)
+                        continue;
+                    if (ctx.nodes[t_tbl].as.ident.is_global)
+                        continue;
+                    if (t_key >= ctx.nodes.size() || ctx.nodes[t_key].type != NodeType::String)
+                        continue;
+                    uint32_t vi = (ti < node.as.assign.value_count)
+                        ? ctx.block_statements[node.as.assign.first_value + ti]
+                        : 0xFFFFFFFF;
+                    if (vi != 0xFFFFFFFF && yields_number(ctx, state, vi, nullptr))
+                        continue;
+                    std::string_view nm(ctx.nodes[t_tbl].as.ident.name, ctx.nodes[t_tbl].as.ident.length);
+                    std::string_view fld(ctx.nodes[t_key].as.string.text, ctx.nodes[t_key].as.string.length);
+                    auto it = state.numeric_table_fields.find({ owner_of_node(state, tgt), nm });
+                    if (it != state.numeric_table_fields.end() && it->second.erase(fld)) {
+                        fields_changed = true;
+                        if (it->second.empty()) {
+                            state.numeric_table_fields.erase(it);
+                        }
+                    }
+                }
+            }
+        } while (fields_changed);
     }
 }
 

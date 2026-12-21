@@ -68,6 +68,8 @@ struct AnalysisState {
     std::vector<std::string> param_names;
     std::map<uint32_t, uint32_t> table_presize;
     std::map<std::string_view, double> global_constants;
+    std::set<std::string> external_global_writes;
+    bool external_globals_dynamic = false;
     std::set<uint32_t> bce_safe_nodes;
     //------------------ numeric_locals/int_flow_locals: names whose every stored value is a number/integer (flow fixpoint)
     std::set<std::string, std::less<>> numeric_locals;

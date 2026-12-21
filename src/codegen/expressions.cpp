@@ -312,16 +312,10 @@ void CodeEmitter::emit_native(uint32_t n_idx) {
                         if (it->second.count(fn)) {
                             size_t idx = state.string_pool_index.at(fn);
                             uint32_t _fsid = field_site_seq++;
-                            if (state.in_multi_impl)
-                                out << "clx::coerce_number(L, ";
-                            out << "([&](){ static thread_local clx::LTableFieldSite _fs" << _fsid
+                            out << "clx::coerce_number(L, ([&](){ static thread_local clx::LTableFieldSite _fs" << _fsid
                                 << "{}; return clx::table_get_field_hint(L, ";
                             emit_node(n.as.table_access.table);
-                            out << ", cstr_[" << idx << "], _fs" << _fsid << "); }())";
-                            if (!state.in_multi_impl)
-                                out << ".as_number()";
-                            if (state.in_multi_impl)
-                                out << ")";
+                            out << ", cstr_[" << idx << "], _fs" << _fsid << "); }()))";
                             return;
                         }
                     }
