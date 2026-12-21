@@ -39,6 +39,25 @@ struct StructShape {
     std::vector<bool> late;
 };
 
+//------------------ StructArray: a file-scope array of records compiled to a native C++ array of structs
+struct StructArray {
+    std::string name;
+    std::string shape_name;
+    std::string cpp_name;
+    std::vector<std::string> fields;
+    std::vector<FieldKind> kinds;
+    uint32_t length = 0;
+    uint32_t decl_node = 0xFFFFFFFF;
+    //------------------ field_param: constructor parameter position feeding each struct field
+    std::vector<uint32_t> field_param;
+};
+
+//------------------ StructArrayElem: a local bound to one element of a promoted struct array (a pointer in codegen)
+struct StructArrayElem {
+    std::vector<std::string> fields;
+    std::vector<FieldKind> kinds;
+};
+
 struct AnalysisState {
     //------------------ Whole-program facts discovered by the optimizer
     std::vector<std::string_view> native_numbers;
@@ -50,6 +69,12 @@ struct AnalysisState {
     std::map<uint32_t, uint32_t> table_presize;
     std::map<std::string_view, double> global_constants;
     std::set<uint32_t> bce_safe_nodes;
+    //------------------ numeric_locals/int_flow_locals: names whose every stored value is a number/integer (flow fixpoint)
+    std::set<std::string, std::less<>> numeric_locals;
+    std::set<std::string, std::less<>> int_flow_locals;
+    //------------------ value_numeric_arrays/int_flow_arrays: arrays whose every stored element is a number/integer (flow fixpoint)
+    std::set<std::string_view> value_numeric_arrays;
+    std::set<std::string_view> int_flow_arrays;
     std::set<std::string_view> pure_numeric_arrays;
     std::set<std::string_view> tables_with_dynamic_length;
     std::map<std::string_view, size_t> known_table_lengths;
@@ -76,6 +101,12 @@ struct AnalysisState {
     std::set<uint32_t> struct_proven_reads;
     //------------------ struct_shapes: per distinct shape, type name + members for declaration emission
     std::map<std::string, StructShape> struct_shapes;
+    //------------------ struct_arrays: file-scope record arrays lowered to native C++ struct arrays (key owns its name)
+    std::map<std::string, StructArray> struct_arrays;
+    //------------------ struct_array_bindings: (enclosing function, name) -> promoted array the name aliases
+    std::map<std::pair<uint32_t, std::string>, std::string> struct_array_bindings;
+    //------------------ struct_array_elems: (enclosing function, local) -> element type of a promoted array
+    std::map<std::pair<uint32_t, std::string>, StructArrayElem> struct_array_elems;
     //------------------ zero_index_tables: fresh {__index=0}-metatable locals; fused t[k]=t[k]<op>const skips __index on miss.
     std::set<std::pair<uint32_t, std::string_view>> zero_index_tables;
     //------------------ dead_stmts: single-occurrence literal-only table decls, never observable; codegen drops them.
@@ -99,6 +130,8 @@ struct AnalysisState {
     std::set<std::string_view> slow_call_funcs;
     //------------------ generic_body_func: FunctionDef whose body is emitted as the generic closure of a mixed function
     uint32_t generic_body_func = 0xFFFFFFFF;
+    //------------------ in_one_value_body: the emitted body returns LValue, not MultiValue
+    bool in_one_value_body = false;
     std::set<std::string_view> reassigned_vars;
     std::set<std::string_view> assigned_targets;
     //------------------ nogc_locals: (owner scope, local) proven to never hold a GC-managed value, so codegen skips its frame slot
@@ -151,6 +184,15 @@ struct AnalysisState {
     std::set<std::string_view> native_dbl_emitted;
     std::set<std::string_view> multi_emitted;
     std::unordered_map<std::string_view, std::string> hoisted_tables;
+    //------------------ table_read_guards: read node -> LTable* guard checked once for the whole statement
+    std::unordered_map<uint32_t, std::string> table_read_guards;
+    //------------------ cmp_swap_hoist: loop-level header copies of one fused compare-swap, empty when not hoisted
+    std::string cmp_swap_arr;
+    std::string cmp_swap_typ;
+    std::string cmp_swap_sz;
+    std::string cmp_swap_cap;
+    //------------------ suppress_stmt_site: statement whose block-level current_site store the fusion already covers
+    uint32_t suppress_stmt_site = 0xFFFFFFFF;
     std::string_view current_fast_func;
     std::string ref_capture;
     std::string raw_lambda_cell;
@@ -188,19 +230,42 @@ inline FieldKind struct_field_kind(const ASTContext &ctx, const AnalysisState &s
     std::string_view tn(ctx.nodes[ta.table].as.ident.name, ctx.nodes[ta.table].as.ident.length);
     auto oit = state.node_func_owner.find(node_idx);
     uint32_t owner = oit != state.node_func_owner.end() ? oit->second : 0xFFFFFFFFu;
-    auto it = state.struct_locals.find({ owner, std::string(tn) });
-    if (it == state.struct_locals.end())
-        return FieldKind::Unknown;
     std::string_view fn(ctx.nodes[ta.key].as.string.text, ctx.nodes[ta.key].as.string.length);
-    for (size_t i = 0; i < it->second.fields.size(); ++i) {
-        if (it->second.fields[i] == fn) {
-            //------------------ an unproven late read may be nil, so it is not a statically known kind
-            if (it->second.late[i] && !state.struct_proven_reads.count(node_idx))
-                return FieldKind::Unknown;
-            return it->second.kinds[i];
+    auto it = state.struct_locals.find({ owner, std::string(tn) });
+    if (it != state.struct_locals.end()) {
+        for (size_t i = 0; i < it->second.fields.size(); ++i) {
+            if (it->second.fields[i] == fn) {
+                if (it->second.late[i] && !state.struct_proven_reads.count(node_idx))
+                    return FieldKind::Unknown;
+                return it->second.kinds[i];
+            }
+        }
+    }
+    auto eit = state.struct_array_elems.find({ owner, std::string(tn) });
+    if (eit != state.struct_array_elems.end()) {
+        for (size_t i = 0; i < eit->second.fields.size(); ++i) {
+            if (eit->second.fields[i] == fn && i < eit->second.kinds.size())
+                return eit->second.kinds[i];
         }
     }
     return FieldKind::Unknown;
+}
+
+//------------------ struct_array_elem_field: promoted array element and field index of a `local.field` access
+inline const StructArrayElem *struct_array_elem_field(const ASTContext &ctx, const AnalysisState &state,
+    uint32_t owner, std::string_view elem, uint32_t key_idx, uint32_t &field_idx) {
+    auto eit = state.struct_array_elems.find({ owner, std::string(elem) });
+    if (eit == state.struct_array_elems.end() || key_idx >= ctx.nodes.size()
+        || ctx.nodes[key_idx].type != NodeType::String)
+        return nullptr;
+    std::string_view fn(ctx.nodes[key_idx].as.string.text, ctx.nodes[key_idx].as.string.length);
+    for (size_t i = 0; i < eit->second.fields.size(); ++i) {
+        if (eit->second.fields[i] == fn) {
+            field_idx = static_cast<uint32_t>(i);
+            return &eit->second;
+        }
+    }
+    return nullptr;
 }
 
 //------------------ builtin_field_ok: static builtin module.field is never written in this file
@@ -222,7 +287,7 @@ inline bool is_purely_integer_expr(const ASTContext &ctx, const AnalysisState &s
         return true;
     if (n.type == NodeType::Identifier) {
         std::string_view nm(n.as.ident.name, n.as.ident.length);
-        return state.native_integers.count(nm) > 0;
+        return state.native_integers.count(nm) > 0 || state.int_flow_locals.count(nm) > 0;
     }
     if (n.type == NodeType::BinaryOp) {
         int bop = n.as.bin_op.op;
@@ -299,7 +364,7 @@ inline bool is_integer_typed_expr(const ASTContext &ctx, const AnalysisState &st
         return true;
     if (n.type == NodeType::Identifier) {
         std::string_view nm(n.as.ident.name, n.as.ident.length);
-        return state.native_integers.count(nm) > 0;
+        return state.native_integers.count(nm) > 0 || state.int_flow_locals.count(nm) > 0;
     }
     if (n.type == NodeType::BinaryOp) {
         int bop = n.as.bin_op.op;

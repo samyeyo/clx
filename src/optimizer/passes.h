@@ -165,6 +165,9 @@ void pass_local_hygiene(const ASTContext &ctx, AnalysisState &state, uint32_t ro
 //------------------ pass_struct_locals: record locals promoted to native C++ structs (kind fixpoint + read presence)
 void pass_struct_locals(const ASTContext &ctx, AnalysisState &state, PassScratch &sk, uint32_t root_node);
 
+//------------------ pass_struct_arrays: file-scope record arrays promoted to native C++ struct arrays
+void pass_struct_arrays(const ASTContext &ctx, AnalysisState &state, PassScratch &sk, uint32_t root_node);
+
 //------------------ pass_nogc_locals: block locals proven to never hold a GC-managed value
 void pass_nogc_locals(const ASTContext &ctx, AnalysisState &state, PassScratch &sk, uint32_t root_node);
 

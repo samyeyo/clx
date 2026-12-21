@@ -10,6 +10,7 @@
 #include "../../include/clx_runtime.h"
 #include "../codegen/codegen.h"
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -73,6 +74,7 @@ bool function_returns_native(const ASTContext &ctx, const AnalysisState &state, 
 
     bool has_return = false;
     bool all_returns_native = true;
+    bool has_jump = false;
 
     auto check_block = [&](auto &self, uint32_t block_idx) -> void {
         if (block_idx == 0xFFFFFFFF || block_idx >= ctx.nodes.size())
@@ -122,12 +124,60 @@ bool function_returns_native(const ASTContext &ctx, const AnalysisState &state, 
                 self(self, stmt.as.generic_for.body_block);
             } else if (stmt.type == NodeType::DoStatement) {
                 self(self, stmt.as.do_stmt.body_block);
+            } else if (stmt.type == NodeType::GotoStatement || stmt.type == NodeType::LabelStatement) {
+                has_jump = true;
             }
         }
     };
 
     check_block(check_block, fn.as.func_def.body_block);
-    return has_return && all_returns_native;
+    if (!has_return || !all_returns_native || has_jump)
+        return false;
+
+    //------------------ a native return is total only if every path reaches a native return; a missing else or a loop can fall through
+    std::function<bool(uint32_t)> block_always_native;
+    std::function<bool(uint32_t)> stmt_always_native;
+    stmt_always_native = [&](uint32_t stmt_idx) -> bool {
+        if (stmt_idx >= ctx.nodes.size())
+            return false;
+        const auto &stmt = ctx.nodes[stmt_idx];
+        if (stmt.type == NodeType::ReturnStatement) {
+            if (stmt.as.return_stmt.value_count != 1)
+                return false;
+            uint32_t vi = ctx.block_statements[stmt.as.return_stmt.first_value];
+            return yields_number(ctx, state, vi, known_numbers, self_name, &param_numbers);
+        }
+        if (stmt.type == NodeType::IfStatement) {
+            uint32_t eb = stmt.as.if_stmt.else_block;
+            if (eb == 0xFFFFFFFF || eb >= ctx.nodes.size())
+                return false;
+            if (!block_always_native(stmt.as.if_stmt.then_block))
+                return false;
+            const auto &en = ctx.nodes[eb];
+            if (en.type == NodeType::IfStatement)
+                return stmt_always_native(eb);
+            if (en.type == NodeType::Block)
+                return block_always_native(eb);
+            return false;
+        }
+        if (stmt.type == NodeType::DoStatement)
+            return block_always_native(stmt.as.do_stmt.body_block);
+        return false;
+    };
+    block_always_native = [&](uint32_t block_idx) -> bool {
+        if (block_idx == 0xFFFFFFFF || block_idx >= ctx.nodes.size())
+            return false;
+        const auto &block = ctx.nodes[block_idx];
+        if (block.type != NodeType::Block)
+            return false;
+        for (uint32_t i = 0; i < block.as.block.count; ++i) {
+            uint32_t si = ctx.block_statements[block.as.block.first_statement + i];
+            if (stmt_always_native(si))
+                return true;
+        }
+        return false;
+    };
+    return block_always_native(fn.as.func_def.body_block);
 }
 
 //------------------ is_literal_number — check if node is a literal integer or number
@@ -143,7 +193,9 @@ bool is_literal_number(const ASTContext &ctx, uint32_t node_idx, double &out_d, 
     }
     if (n.type == NodeType::Number) {
         out_d = n.as.number.val;
-        out_i = static_cast<int64_t>(out_d);
+        out_i = 0;
+        if (!flt_to_integer(out_d, out_i))
+            out_i = 0;
         out_is_int = false;
         return true;
     }
@@ -189,6 +241,7 @@ void Optimizer::run(const ASTContext &ctx, uint32_t root_node) {
     pass_int_returns_masks(ctx, state, scratch, root_node);
     pass_local_hygiene(ctx, state, root_node);
     pass_struct_locals(ctx, state, scratch, root_node);
+    pass_struct_arrays(ctx, state, scratch, root_node);
     pass_nogc_locals(ctx, state, scratch, root_node);
 }
 

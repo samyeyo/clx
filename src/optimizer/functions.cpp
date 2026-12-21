@@ -165,6 +165,81 @@ void pass_callables(const ASTContext &ctx, AnalysisState &state, PassScratch &sk
         }
     }
 
+    {
+        std::set<std::string_view> table_locals;
+        auto note_table_local = [&](uint32_t target_idx, uint32_t value_idx) {
+            if (target_idx >= ctx.nodes.size() || value_idx >= ctx.nodes.size())
+                return;
+            const auto &t = ctx.nodes[target_idx];
+            const auto &vin = ctx.nodes[value_idx];
+            if (t.type != NodeType::Identifier || t.as.ident.is_global)
+                return;
+            bool is_table = vin.type == NodeType::TableConstructor;
+            if (!is_table && vin.type == NodeType::CallExpression) {
+                uint32_t tgt = vin.as.call_expr.target;
+                if (tgt < ctx.nodes.size() && ctx.nodes[tgt].type == NodeType::Identifier
+                    ) {
+                    std::string_view cn(ctx.nodes[tgt].as.ident.name, ctx.nodes[tgt].as.ident.length);
+                    is_table = (cn == "setmetatable");
+                }
+            }
+            if (is_table)
+                table_locals.insert(std::string_view(t.as.ident.name, t.as.ident.length));
+        };
+        for (const auto &nd : ctx.nodes) {
+            if (nd.type == NodeType::LocalDecl) {
+                for (uint32_t i = 0; i < nd.as.local_decl.ident_count && i < nd.as.local_decl.value_count; ++i)
+                    note_table_local(ctx.block_statements[nd.as.local_decl.first_ident + i],
+                        ctx.block_statements[nd.as.local_decl.first_value + i]);
+            } else if (nd.type == NodeType::Assignment) {
+                for (uint32_t i = 0; i < nd.as.assign.target_count && i < nd.as.assign.value_count; ++i)
+                    note_table_local(ctx.block_statements[nd.as.assign.first_target + i],
+                        ctx.block_statements[nd.as.assign.first_value + i]);
+            }
+        }
+
+        std::map<std::string_view, uint32_t> func_by_name;
+        for (const auto &fdef : func_defs)
+            func_by_name[fdef.first] = fdef.second;
+
+        for (const auto &nd : ctx.nodes) {
+            if (nd.type != NodeType::CallExpression)
+                continue;
+            uint32_t tgt = nd.as.call_expr.target;
+            if (tgt >= ctx.nodes.size() || ctx.nodes[tgt].type != NodeType::Identifier)
+                continue;
+            std::string_view callee(ctx.nodes[tgt].as.ident.name, ctx.nodes[tgt].as.ident.length);
+            auto fit = func_by_name.find(callee);
+            if (fit == func_by_name.end())
+                continue;
+            const auto &fn = ctx.nodes[fit->second].as.func_def;
+            auto &nvec = state.func_param_native[callee];
+            for (uint32_t ai = 0; ai < nd.as.call_expr.arg_count && ai < nvec.size(); ++ai) {
+                uint32_t a_idx = ctx.block_statements[nd.as.call_expr.first_arg + ai];
+                if (a_idx >= ctx.nodes.size())
+                    continue;
+                const auto &an = ctx.nodes[a_idx];
+                bool not_a_number = an.type == NodeType::TableConstructor || an.type == NodeType::String
+                    || an.type == NodeType::TrueLiteral || an.type == NodeType::FalseLiteral
+                    || an.type == NodeType::NilLiteral || an.type == NodeType::FunctionDef;
+                if (!not_a_number && an.type == NodeType::Identifier)
+                    not_a_number = table_locals.count(
+                        std::string_view(an.as.ident.name, an.as.ident.length)) > 0;
+                if (!not_a_number)
+                    continue;
+                nvec[ai] = false;
+                if (ai < fn.param_count) {
+                    uint32_t p_idx = ctx.block_statements[fn.first_param + ai];
+                    if (p_idx < ctx.nodes.size() && ctx.nodes[p_idx].type == NodeType::Identifier) {
+                        std::string_view pname(ctx.nodes[p_idx].as.ident.name, ctx.nodes[p_idx].as.ident.length);
+                        disqualified.insert(pname);
+                        known_numbers.erase(pname);
+                    }
+                }
+            }
+        }
+    }
+
     for (auto fname : escaped_funcs) {
         for (const auto &fdef : func_defs) {
             if (fdef.first == fname) {
@@ -697,20 +772,6 @@ void pass_callables(const ASTContext &ctx, AnalysisState &state, PassScratch &sk
         }
     }
 
-    for (const auto &fdef : func_defs) {
-        if (state.func_param_native.count(fdef.first)) {
-            const auto &fn = ctx.nodes[fdef.second].as.func_def;
-            for (size_t p = 0; p < fn.param_count; ++p) {
-                if (state.func_param_native[fdef.first][p]) {
-                    uint32_t p_idx = ctx.block_statements[fn.first_param + p];
-                    std::string_view pname(ctx.nodes[p_idx].as.ident.name, ctx.nodes[p_idx].as.ident.length);
-                    if (!ctx.nodes[p_idx].as.ident.is_captured) {
-                        known_numbers.insert(pname);
-                    }
-                }
-            }
-        }
-    }
 
     for (uint32_t i = 0; i < ctx.nodes.size(); ++i) {
         if (ctx.nodes[i].type == NodeType::TableAccess) {

@@ -86,11 +86,38 @@ inline bool yields_number(const ASTContext &ctx, const AnalysisState &state, uin
             goto done;
         }
 
-        if (op == static_cast<int>(BinaryOp::Or)
-            && yields_number(ctx, state, n.as.bin_op.right, known_numbers, self_name, param_numbers, depth)) {
-            uint32_t left = n.as.bin_op.left;
-            if (ctx.nodes[left].type == NodeType::CallExpression
-                || yields_number(ctx, state, left, known_numbers, self_name, param_numbers, depth)) {
+        if (op == static_cast<int>(BinaryOp::Or)) {
+            uint32_t lop = n.as.bin_op.left;
+            while (lop < ctx.nodes.size() && ctx.nodes[lop].type == NodeType::ParenExpression)
+                lop = ctx.nodes[lop].as.paren_expr.expr;
+            bool left_ok = yields_number(ctx, state, n.as.bin_op.left, known_numbers, self_name, param_numbers, depth);
+            if (!left_ok && lop < ctx.nodes.size() && ctx.nodes[lop].type == NodeType::CallExpression) {
+                //------------------ tonumber returns a number or nil, so `tonumber(x) or d` is always numeric unless the global is assigned
+                uint32_t _ct = ctx.nodes[lop].as.call_expr.target;
+                if (_ct < ctx.nodes.size() && ctx.nodes[_ct].type == NodeType::Identifier
+                    && ctx.nodes[_ct].as.ident.is_global) {
+                    std::string_view _cn(ctx.nodes[_ct].as.ident.name, ctx.nodes[_ct].as.ident.length);
+                    left_ok = _cn == "tonumber" && state.assigned_targets.count(_cn) == 0;
+                } else if (_ct < ctx.nodes.size() && ctx.nodes[_ct].type == NodeType::TableAccess) {
+                    const auto &_ta = ctx.nodes[_ct].as.table_access;
+                    if (_ta.table < ctx.nodes.size() && _ta.key < ctx.nodes.size()
+                        && ctx.nodes[_ta.table].type == NodeType::Identifier && ctx.nodes[_ta.table].as.ident.is_global
+                        && ctx.nodes[_ta.key].type == NodeType::String) {
+                        std::string_view _mod(ctx.nodes[_ta.table].as.ident.name, ctx.nodes[_ta.table].as.ident.length);
+                        std::string_view _key(ctx.nodes[_ta.key].as.string.text, ctx.nodes[_ta.key].as.string.length);
+                        left_ok = _mod == "math" && _key == "tointeger" && builtin_field_ok(state, _mod, _key);
+                    }
+                }
+            }
+            if (left_ok
+                && yields_number(ctx, state, n.as.bin_op.right, known_numbers, self_name, param_numbers, depth)) {
+                result = true;
+                goto done;
+            }
+            if (lop < ctx.nodes.size() && ctx.nodes[lop].type == NodeType::BinaryOp
+                && ctx.nodes[lop].as.bin_op.op == static_cast<int>(BinaryOp::And)
+                && yields_number(ctx, state, ctx.nodes[lop].as.bin_op.right, known_numbers, self_name, param_numbers, depth)
+                && yields_number(ctx, state, n.as.bin_op.right, known_numbers, self_name, param_numbers, depth)) {
                 result = true;
                 goto done;
             }
@@ -246,6 +273,10 @@ inline bool yields_number(const ASTContext &ctx, const AnalysisState &state, uin
 
     if (n.type == NodeType::Identifier) {
         std::string_view name(n.as.ident.name, n.as.ident.length);
+        if (!n.as.ident.is_global && state.numeric_locals.count(name)) {
+            result = true;
+            goto done;
+        }
         if (n.as.ident.is_global && state.global_constants.count(name)) {
             result = true;
             goto done;
