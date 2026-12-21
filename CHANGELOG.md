@@ -6,6 +6,76 @@ The format is loosely based on Keep a Changelog and the project follows Semantic
 
 ---
 
+## [unreleased]
+
+### Added
+
+* `extern [[ ... ]]` blocks. Raw C++ inserted at file scope before the module body; every top-level function with a clx signature is auto-registered to Lua by name. `local extern` binds them as locals instead of globals. `extern` is a replaceable global function name, not a keyword.
+* Loadable modules. `clx mylib.lua --shared -o mylib.so` builds one Lua module as a native library. `package.searchers[3]` is the C searcher in every build (including `--minimal`): it searches `package.cpath`, maps dots to directories and underscores, and calls `luaopen_*`. No `--dynamic` is needed. Linux and macOS use the host's runtime symbols; Windows links its own runtime copy. `--shared` takes one `.lua` file.
+* `package.loadlib(path, symbol)` loads a `--shared` library from an explicit path and returns its loader, checking the `clx_module_abi` marker.
+* Incremental build cache for executables. Unchanged inputs reuse the previous executable; each generated module is a cached object, so only a changed module is recompiled. `CLX_CACHE_DIR` sets the cache directory and `CLX_NO_CACHE=1` disables it. `--cpp`, `--object`, `--static`, and `--shared` builds skip the cache.
+* Struct-array promotion. A file-scope local array of record tables built from one local constructor becomes a native C++ array of structs when its whole life is visible; element reads use bounds-checked struct pointers, and any other use keeps the whole array on the table path. `benchmarks/nbody.lua` is the motivating case.
+* `collectgarbage("stats")` now reports `strings` and `string_cap`.
+
+### Changed
+
+* Adaptive runtime linking for executables. Builds select link-level runtime components from the compiled scripts: `libclx_link_tables` + `libclx_link_gc` (paired) for simple scripts, and `libclx_link_threads` for scripts without coroutines. Scripts using full tables, metatables, GC features, std or native modules, or coroutines link the full runtime. `CLX_MINIMAL_PROFILE` is removed; `--minimal` still links base + package only.
+* On-demand standard library startup. String literals and lowered builtin calls no longer open the string library; a runtime `string` global, string method or dynamic field access, metatable inspection, or `--modules string` opens it.
+* `--size` enables LTO (`-flto=auto`) on GCC/Clang outside Windows, matching `--fast`; `--debug` stays without LTO.
+* On Linux, `-rdynamic` is emitted only when the program can load code at run time (`require`, `package`, `loadlib`, a `--modules` archive, or `--dynamic`) or builds with `--debug`.
+* `LTable` has two sizes: an 88-byte compact form for tables built only from positional elements, and a 160-byte form with three inline named string fields for named or empty tables. The metatable pointer is in the header, the eight inline-cache entries are embedded in the extension, and small hash tables keep four entries in the extension.
+* Dynamic arrays start in the two inline slots; the third write or a sparse write up to index 8 moves the array to an eight-slot heap block, preserving key placement and `next` behavior.
+* Repeated method calls cache the `__index` lookup: two entries on the metatable and four per call site, invalidated by a class field, `__index`, metatable, or recycled-table change. Polymorphic call sites are supported.
+* A new numeric-flow pass follows values through locals, assignments, array stores, and copies between arrays, proving numeric locals and arrays and keeping the integer subtype of array elements. Constant propagation handles single-write `x = x or N` globals and table keys held in local string constants. Repeated constant-index table reads share one guard per statement.
+* Direct type checks. `type(x) == "name"` lowers to a `ValueType` tag comparison, and a local `type()` result used only for such comparisons stays a tag. A returned string-builder concatenation appends its trailing literal before the single intern.
+* Compile-time string literals are laid out as one static image per module and adopted by the string pool, removing the slot-array build from startup.
+* Interned strings are reclaimed by a major collection when unreachable, with a mark per string header, protection until the next cycle, a live-byte threshold, and size-class arena reuse. Deleted table string keys drop their pointer and table cache hits verify the stored key; tombstones keep the deleted key hash so `next` matches only the deleted key and raises for absent keys, and insert skips tombstones before reusing one.
+* `string.format` uses `std::to_chars` for plain integers and finite floats, falling back to `snprintf`. `string.find`, `gmatch`, and `gsub` skip bytes that cannot start a leading pattern head with a SIMD scan (SSE2, AVX2, NEON, scalar fallback) covering `%` and bracket classes, refreshing on locale change.
+* Single-result call sites can use a one-value generated body without a `MultiValue`; calls into generated Lua bodies skip the caller root range because the body roots its own arguments.
+* Compare-swap loops keep the array header outside the loop and refresh it only after a slow store.
+* The global `arg` table is built only when the program can observe it (`arg`, `_G`, `_ENV`, `load`, `require`, modules, or dynamic features).
+* `--dynamic` chunks share the program's `package` table; their `require` uses `package.cpath` and can load `--shared` modules, with the Lua-file searcher still running before the C searcher.
+* `table.sort` is now stable: equal elements keep their original order.
+* The generational collector paces marking by allocation, traces compact and inline table fields, and keeps write barriers active during a mark.
+
+### Fixed
+
+* `--dynamic` builds no longer replace `package.searchers[3]` with the old C-loader stub, so `require` of a `--shared` module works in compiled code and loaded chunks.
+* `package.searchers[3]` and `package.loadlib` check the `clx_module_abi` marker; a stock Lua C module is rejected with `<path> is not a valid clx shared library`. Link stock C modules with `--modules`.
+* A function parameter used in arithmetic is no longer assumed numeric; a table argument now calls its arithmetic metamethods.
+* A function parameter used in arithmetic only inside a runtime `type()` guard or after an early return is no longer coerced to a number at function entry, so dynamic calls that take the non-numeric path stay valid (bcfeaa5).
+* A closure that captures a function parameter no longer lets the garbage collector free the captured value: the parameter's heap cell is now included in the closure's traced cells, so captured tables stay valid after `collectgarbage()` and after enough allocations to trigger a collection (2c34bca).
+* `rawequal` now compares runtime-created strings by content, so a string returned by `string.sub` or concatenation is raw-equal to an equal string literal (793c572).
+* A recycled table cannot skip `__newindex` from a stale inline-array hint, cannot answer from a previous life's `__index` or method cache, and a recycled metatable resets its cached `__mode`.
+* `next(t, key)` after the current key was deleted continues after the tombstone instead of raising `invalid key to 'next'`; absent keys still raise.
+* A weak table moves inline named fields into the hash before collection; inline fields are traced and visible to finalizers.
+* Inline named fields are copied both ways between clx and `--dynamic` VM tables, including metatables.
+* Minor collections no longer free old objects; a promoted table remembers any young child that stays young after the walk.
+* Numeric table-field hints and `table_set_direct` now require a non-escaping table (no alias, global/field store, return, capture, call argument including `setmetatable`, or dynamic key), field writes must be proven numeric, and hinted field reads use checked number coercion instead of silently returning `0.0` on a non-number.
+* Global constant propagation now accounts for writes from all input files, single-assignment and source-order checks, and dynamic global writes (`_G`, `_ENV`, wildcard `global`, `rawset`, `setfenv`, loaders, `require`), so a module constant updated from another translation unit is read through the global environment.
+* On macOS, executables that can load code at run time now link with `-export_dynamic` and without LTO, so `--shared` modules resolve runtime symbols and TLS wrappers from the host executable.
+
+### Tests
+
+* The suite now has 117 tests, covering inline fields, small arrays and recycling, struct-array promotion and escaping fallback, metamethod dispatch on parameters, method-cache invalidation, loadable modules in AOT and `--dynamic` builds, `package.loadlib`, stock C module rejection, and when the string library opens.
+* Cross-module regression tests (`tests/conformance/crossmod_*`) cover escaped record fields, foreign metatable `__newindex` interception, cross-TU global writes, and source-order global folding.
+* `tests/run.sh` exports `CLX` so tests that build a second program use the same compiler.
+
+### Documentation
+
+* Updated the CLI reference, modules, compatibility, dynamic Lua, architecture, runtime, optimization, installation, and C API pages, plus the website. Added the inline C++ (`extern`) guide. The docs cover loadable modules and `--shared`, `package.cpath` and `package.loadlib`, searcher precedence, incremental builds (`CLX_CACHE_DIR`/`CLX_NO_CACHE`), adaptive runtime linking and link-selected objects, on-demand standard library startup, `--size` LTO, struct-array promotion, cross-TU global constants, numeric-table-field escape filtering, the two-size `LTable`, and the Windows/POSIX `--shared` runtime linking.
+
+### Build
+
+* New link-selected runtime objects (`libclx_link_{tables,gc,threads}.o` / `clx_link_*.obj`, with `_size` variants) are built and installed to `<libdir>/clx`; CMake targets use matching `clxlink_*` names and MSVC runtime settings.
+* Header guards are now `#pragma once`.
+* `CLX_ARENA_DEFAULT_FIELDS` is a fixed `constexpr` and `LTABLE_INLINE_FIELDS` is fixed at 3 (no `-D` override). `CLX_INSTALL_BINDIR` and `CLX_ARCH` compile definitions are removed; `CLX_ARCH` remains a CMake option that sets arch flags.
+* `CLX_BUILD_AS_DLL` is defined for Windows `--shared` builds so `CLX_API` exports `luaopen_*` from the DLL.
+
+### Benchmarks
+
+* New `benchmarks/lorem.lua` pattern-matching benchmark over a 2.2 MB Lorem Ipsum file covering `%` classes, bracket and negated classes, the escaped bracket class `["\\]`, `gsub`, and plain `find`.
+
 ## [0.6.0] - 2026-12-06
 
 ### Added
