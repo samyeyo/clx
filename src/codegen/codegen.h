@@ -38,6 +38,10 @@ struct LocalVar {
     bool has_intf = false;
     bool has_ii = false;
     bool is_int_counter = false;
+    //------------------ is_native_int: the local is declared as a C++ int64_t, not an LValue or a flagged double
+    bool is_native_int = false;
+    //------------------ is_type_tag: the local holds a clx::ValueType tag from type(), not an LValue string
+    bool is_type_tag = false;
     LocalVar() = default;
 
     LocalVar(std::string_view n, bool boxed)
@@ -60,8 +64,8 @@ public:
     //------------------ CodeEmitter: constructs emitter for a given AST context, output file, and analysis results
     CodeEmitter(const ASTContext &context, const char *output_path, AnalysisState &analysis);
 
-    //------------------ emit: generates C++ code for the AST rooted at root_node
-    void emit(uint32_t root_node, std::string_view module_name);
+    //------------------ emit: generates C++ code for the AST rooted at root_node; c_linkage exports luaopen_* for a loadable module
+    void emit(uint32_t root_node, std::string_view module_name, bool c_linkage = false);
 
 private:
     const ASTContext &ctx;
@@ -75,9 +79,11 @@ private:
 
     //------------------ is_local: checks if name is a local and sets out_is_boxed
     bool is_local(std::string_view name, bool &out_is_boxed);
+    //------------------ function_fast_unwind_safe: body has no RAII local a pcall longjmp would skip
+    bool function_fast_unwind_safe(uint32_t func_node_idx);
 
-    //------------------ gc_cells_arg: initializer list of in-scope upvalue cells for GC rooting of escaped closures
-    std::string gc_cells_arg(const std::string &exclude = "");
+    //------------------ gc_cells_arg: initializer list of in-scope upvalue cells for GC rooting of escaped closures. body_root is the FunctionDef node: only cells its body can name are listed. 0xFFFFFFFF roots them all.
+    std::string gc_cells_arg(const std::string &exclude = "", uint32_t body_root = 0xFFFFFFFF);
 
     //------------------ CallSiteEntry: interned call-site descriptor emitted into the per-TU `_sites[]` table
     struct CallSiteEntry {
@@ -89,6 +95,10 @@ private:
 
     std::vector<CallSiteEntry> call_sites;
     std::map<uint64_t, uint32_t> call_site_ids;
+    //------------------ method_site_seq: unique C++ name for each generated per-call-site method cache
+    uint32_t method_site_seq = 0;
+    //------------------ field_site_seq: unique C++ name for each generated per-site property cache
+    uint32_t field_site_seq = 0;
     //------------------ close_guard_funcs: per-function memo of list_has_close_guard for the current function body
     std::map<uint32_t, bool> close_guard_funcs;
     std::string call_site_table();
@@ -104,6 +114,10 @@ private:
     std::string int_flag_expr(uint32_t expr_idx, int depth);
     //------------------ int_value_expr: exact C++ int64 expression for an integral node; ok reports failure
     std::string int_value_expr(uint32_t expr_idx, int depth, bool *ok = nullptr);
+    //------------------ int_shadow_expr: exact int64 shadow value, guarded only when evaluating it can trap on stale shadows
+    std::string int_shadow_expr(uint32_t expr_idx, const std::string &flag_expr);
+    //------------------ int_key_expr: exact C++ int64 text for a key known to be an integer, or an empty string
+    std::string int_key_expr(uint32_t key_idx);
     //------------------ numeric_key_expr: LValue key for a numeric node, preserving an exact Int64 subtype
     std::string numeric_key_expr(uint32_t key_idx, std::string_view kd);
     //------------------ fast_call_box_flag: C++ bool expression restoring the return subtype of a fast call
@@ -121,6 +135,7 @@ private:
     //------------------ emit_call_site: emits one static CallSite descriptor and returns its address expression
     std::string emit_call_site(int line, bool is_method, bool name_short, bool is_tail = false);
 
+
     //------------------ func_has_close_guard: true when the current body may run a __close before a tail return completes
     bool func_has_close_guard();
 
@@ -135,6 +150,8 @@ private:
 
     //------------------ emitXxx: emission logic for one AST NodeType, called from emit_node's dispatcher
     void emitIntrinsicCall(const ASTNode &node, uint32_t node_idx);
+    //------------------ emitExternFunction: emits clx::cfunction for one name from an extern block
+    void emitExternFunction(const ASTNode &node, uint32_t node_idx);
     //------------------ emit_intrinsic_native_body: raw double-context emission of an IntrinsicCall
     void emit_intrinsic_native_body(const ASTNode &node);
     void emitCallExpression(const ASTNode &node, uint32_t node_idx);
@@ -146,6 +163,9 @@ private:
 
     //------------------ try_emit_array_cmp: numeric fast path for two hoisted array reads; want_bool skips boxing
     bool try_emit_array_cmp(int cmp_op, uint32_t l_idx, uint32_t r_idx, bool want_bool = false);
+
+    //------------------ try_emit_type_tag_cmp: direct ValueType check for type(x) == "name" and local tag comparisons
+    bool try_emit_type_tag_cmp(uint32_t l_idx, uint32_t r_idx, int op, bool want_bool);
 
     //------------------ SwapIdiomMatch: a proven `local x = A[i]; A[j] = A[k]; A[l] = x` sequence eligible for fusion.
     struct SwapIdiomMatch {
@@ -190,7 +210,7 @@ private:
         uint32_t body_line = 0;
     };
 
-    //------------------ try_match_cmp_swap: true for a fused compare+swap `if` (an else attaches to the fused block)
+    //------------------ try_match_cmp_swap: true for a fused compare+swap `if` that has no else branch
     bool try_match_cmp_swap(uint32_t if_idx, CmpSwapMatch &m);
 
     //------------------ emit_cmp_swap: one guard lattice feeding a native compare and, when true, a raw exchange
@@ -207,6 +227,12 @@ private:
 
     //------------------ emit_param_root: frame root for a parameter/generic-for variable (bound at header, not by LocalDecl).
     void emit_param_root(std::string_view lua_name, std::string_view cpp_name);
+
+    //------------------ emit_statement_guards: one LTable* + array_size guard for repeated constant-index reads in a statement
+    void emit_statement_guards(uint32_t stmt_idx, std::vector<uint32_t> &added);
+    //------------------ collect_read_guard_sites: gathers constant-index reads of one local table under a node
+    void collect_read_guard_sites(uint32_t idx, int depth,
+        std::map<std::string, std::vector<std::pair<uint32_t, uint32_t>>> &reads);
 
     //------------------ emit_loop_table_hoists: hoist an LTable* per loop for definitely-tabled locals; added collects names to restore.
     void emit_loop_table_hoists(uint32_t body_idx, std::vector<std::string_view> &added);
@@ -245,6 +271,8 @@ private:
     bool multi_call_eligible(uint32_t target_idx, uint32_t first_arg, uint32_t arg_count, uint32_t &out_n);
     void emit_multi_call(std::string_view fname, uint32_t first_arg, uint32_t arg_count);
     void emitReturnStatement(const ASTNode &node, uint32_t node_idx);
+    //------------------ try_emit_sb_return_concat: append trailing string literals to a builder and intern once
+    bool try_emit_sb_return_concat(uint32_t node_idx, uint32_t v_idx);
     //------------------ emitAssignmentLike: handles GlobalDeclStatement, LocalDecl, and Assignment
     void emitAssignmentLike(const ASTNode &node, uint32_t node_idx);
     void emitDoStatement(const ASTNode &node, uint32_t node_idx);
@@ -265,6 +293,8 @@ private:
     void emitGenericForStatement(const ASTNode &node, uint32_t node_idx);
     void emitTableConstructor(const ASTNode &node, uint32_t node_idx);
     void emitTableAccess(const ASTNode &node, uint32_t node_idx);
+    //------------------ emitTableAccessRegular: the unguarded table read/fallback path
+    void emitTableAccessRegular(const ASTNode &node, uint32_t node_idx);
     void emitVararg(const ASTNode &node, uint32_t node_idx);
     void emitBreakStatement(const ASTNode &node, uint32_t node_idx);
 };

@@ -195,7 +195,7 @@ std::string CodeEmitter::int_flag_expr(uint32_t expr_idx, int depth) {
         if (is_local(nm, boxed, cpp)) {
             for (auto it = locals.rbegin(); it != locals.rend(); ++it) {
                 if (it->name == nm) {
-                    if (it->is_int_counter)
+                    if (it->is_int_counter || it->is_native_int)
                         return "true";
                     if (!it->has_intf)
                         return "false";
@@ -228,6 +228,19 @@ std::string CodeEmitter::int_flag_expr(uint32_t expr_idx, int depth) {
     if (n.type == NodeType::TableAccess) {
         uint32_t tbl_idx = n.as.table_access.table;
         uint32_t key_idx = n.as.table_access.key;
+        if (tbl_idx < ctx.nodes.size() && key_idx < ctx.nodes.size()) {
+            const auto &tn = ctx.nodes[tbl_idx];
+            if (tn.type == NodeType::Identifier && !tn.as.ident.is_global) {
+                std::string_view an(tn.as.ident.name, tn.as.ident.length);
+                if (state.int_numeric_arrays.count(an) && is_purely_integer_expr(ctx, state, key_idx)) {
+                    //------------------ keep the flag in step with int_value_expr: an unrenderable key must not claim an exact value
+                    bool kok = false;
+                    int_value_expr(key_idx, 1, &kok);
+                    if (kok)
+                        return "true";
+                }
+            }
+        }
         if (tbl_idx < ctx.nodes.size() && key_idx < ctx.nodes.size() && ctx.nodes[tbl_idx].type == NodeType::Identifier
             && ctx.nodes[tbl_idx].as.ident.is_global && ctx.nodes[key_idx].type == NodeType::String) {
             std::string_view tn(ctx.nodes[tbl_idx].as.ident.name, ctx.nodes[tbl_idx].as.ident.length);
@@ -287,7 +300,7 @@ std::string CodeEmitter::int_value_expr(uint32_t expr_idx, int depth, bool *ok) 
             for (auto it = locals.rbegin(); it != locals.rend(); ++it) {
                 if (it->name == nm) {
                     std::string cn = it->cpp_name.empty() ? std::string(nm) : it->cpp_name;
-                    if (it->is_int_counter || state.native_integers.count(std::string(nm))) {
+                    if (it->is_int_counter || it->is_native_int) {
                         if (ok)
                             *ok = true;
                         if (boxed)
@@ -350,6 +363,22 @@ std::string CodeEmitter::int_value_expr(uint32_t expr_idx, int depth, bool *ok) 
     if (n.type == NodeType::TableAccess) {
         uint32_t tbl_idx = n.as.table_access.table;
         uint32_t key_idx = n.as.table_access.key;
+        if (tbl_idx < ctx.nodes.size() && key_idx < ctx.nodes.size()) {
+            const auto &tn = ctx.nodes[tbl_idx];
+            if (tn.type == NodeType::Identifier && !tn.as.ident.is_global) {
+                std::string_view an(tn.as.ident.name, tn.as.ident.length);
+                if (state.int_numeric_arrays.count(an) && is_purely_integer_expr(ctx, state, key_idx)) {
+                    bool kok = false;
+                    std::string kv = int_value_expr(key_idx, depth + 1, &kok);
+                    if (kok) {
+                        if (ok)
+                            *ok = true;
+                        std::string ln = "l_" + std::string(an);
+                        return ln + "[clx::pure_array_index(L, static_cast<double>(" + kv + "), " + ln + ".size())]";
+                    }
+                }
+            }
+        }
         if (tbl_idx < ctx.nodes.size() && key_idx < ctx.nodes.size() && ctx.nodes[tbl_idx].type == NodeType::Identifier
             && ctx.nodes[tbl_idx].as.ident.is_global && ctx.nodes[key_idx].type == NodeType::String) {
             std::string_view tn(ctx.nodes[tbl_idx].as.ident.name, ctx.nodes[tbl_idx].as.ident.length);
@@ -405,6 +434,42 @@ std::string CodeEmitter::int_value_expr(uint32_t expr_idx, int depth, bool *ok) 
     return "0";
 }
 
+//------------------ int_shadow_expr: exact int64 shadow value, guarded only when evaluating it can trap on stale shadows
+std::string CodeEmitter::int_shadow_expr(uint32_t expr_idx, const std::string &flag_expr) {
+    bool can_trap = false;
+    std::function<void(uint32_t, int)> scan = [&](uint32_t idx, int depth) {
+        if (can_trap || depth > 24 || idx == 0xFFFFFFFF || idx >= ctx.nodes.size())
+            return;
+        const auto &n = ctx.nodes[idx];
+        if (n.type == NodeType::ParenExpression) {
+            scan(n.as.paren_expr.expr, depth + 1);
+        } else if (n.type == NodeType::BinaryOp) {
+            int bop = n.as.bin_op.op;
+            if (bop == static_cast<int>(BinaryOp::FloorDiv) || bop == static_cast<int>(BinaryOp::Mod)) {
+                can_trap = true;
+                return;
+            }
+            scan(n.as.bin_op.left, depth + 1);
+            scan(n.as.bin_op.right, depth + 1);
+        } else if (n.type == NodeType::UnaryOp && n.as.unary_op.op == static_cast<int>(UnaryOp::Minus)) {
+            scan(n.as.unary_op.expr, depth + 1);
+        } else if (n.type == NodeType::TableAccess) {
+            uint32_t tbl_idx = n.as.table_access.table;
+            if (tbl_idx < ctx.nodes.size() && ctx.nodes[tbl_idx].type == NodeType::Identifier
+                && !ctx.nodes[tbl_idx].as.ident.is_global) {
+                std::string_view an(ctx.nodes[tbl_idx].as.ident.name, ctx.nodes[tbl_idx].as.ident.length);
+                if (state.int_numeric_arrays.count(an))
+                    can_trap = true;
+            }
+        }
+    };
+    scan(expr_idx, 0);
+    std::string val = "(int64_t)(" + int_value_expr(expr_idx, 1) + ")";
+    if (!can_trap)
+        return val;
+    return flag_expr + " ? " + val + " : 0";
+}
+
 //------------------ numeric_key_expr: preserves the Int64 subtype of a numeric key, else key_of's float view
 std::string CodeEmitter::numeric_key_expr(uint32_t key_idx, std::string_view kd) {
     bool ok = false;
@@ -417,6 +482,15 @@ std::string CodeEmitter::numeric_key_expr(uint32_t key_idx, std::string_view kd)
     if (ifl != "false")
         return "clx::key_of_native(" + std::string(kd) + ", " + ifl + ", " + iv + ")";
     return "clx::key_of(" + std::string(kd) + ")";
+}
+
+//------------------ int_key_expr: exact int64 text for a key known to be an integer, or an empty string. A local with a runtime int flag is not known to be an integer: its int shadow is 0 when the flag is off, so only a key whose flag is statically true may index a slot directly.
+std::string CodeEmitter::int_key_expr(uint32_t key_idx) {
+    if (int_flag_expr(key_idx, 0) != "true")
+        return std::string();
+    bool ok = false;
+    std::string iv = int_value_expr(key_idx, 0, &ok);
+    return ok ? iv : std::string();
 }
 
 //------------------ unboxed_arg_ok: argument whose double, int-flag and int-shadow are exact without boxing
@@ -556,7 +630,8 @@ std::string CodeEmitter::call_site_table() {
 }
 
 //------------------ emit: generates C++ code for the AST rooted at root_node
-void CodeEmitter::emit(uint32_t root_node, std::string_view module_name) {
+void CodeEmitter::emit(uint32_t root_node, std::string_view module_name, bool c_linkage)
+{
     call_sites.clear();
     call_site_ids.clear();
     close_guard_funcs.clear();
@@ -771,6 +846,16 @@ void CodeEmitter::emit(uint32_t root_node, std::string_view module_name) {
     out << "#include <clx.h>\n";
     out << "#include <atomic>\n\n";
 
+    if (!ctx.extern_blocks.empty()) {
+        for (const auto &block : ctx.extern_blocks) {
+            out << "#line " << block.line << " \"" << ctx.filename << "\"\n";
+            out << block.code;
+            if (block.code.empty() || block.code.back() != '\n')
+                out << "\n";
+            out << "#line 1 \"" << output_path << "\"\n\n";
+        }
+    }
+
     size_t site_table_pos = out.str().size();
 
     if (!state.string_pool.empty()) {
@@ -817,6 +902,99 @@ void CodeEmitter::emit(uint32_t root_node, std::string_view module_name) {
     if (!state.struct_shapes.empty())
         out << "} // namespace\n\n";
 
+    for (const auto &_sakv : state.struct_arrays) {
+        const StructArray &_sa = _sakv.second;
+        out << "static " << _sa.shape_name << " " << _sa.cpp_name << "[" << _sa.length << "];\n";
+    }
+    if (!state.struct_arrays.empty())
+        out << "\n";
+
+    std::string cstr_adopt;
+    if (!state.string_pool.empty()) {
+        size_t n = state.string_pool.size();
+        size_t cap = 64;
+        while (cap < n * 2 + 1)
+            cap *= 2;
+
+        std::vector<uint8_t> occupied(cap, 0);
+        std::vector<size_t> slot_assignments(n);
+        std::vector<size_t> offsets(n);
+        std::vector<uint64_t> hashes(n);
+        size_t mask = cap - 1;
+        size_t blob_size = 0;
+
+        for (size_t i = 0; i < n; ++i) {
+            std::string decoded(state.string_pool[i]);
+            uint64_t h = (decoded.length() <= 8) ? swar_hash_8(decoded.data(), decoded.length())
+                                                 : wyhash_str(decoded.data(), decoded.length());
+            hashes[i] = h;
+            size_t idx = h & mask;
+            while (occupied[idx])
+                idx = (idx + 1) & mask;
+            occupied[idx] = 1;
+            slot_assignments[i] = idx;
+            offsets[i] = blob_size;
+            blob_size += (16 + decoded.size() + 1 + 15) & ~size_t(15);
+        }
+
+        //------------------ string image: 16-byte header plus bytes per literal, laid out exactly as make_slot does
+        std::vector<unsigned char> blob(blob_size, 0);
+        for (size_t i = 0; i < n; ++i) {
+            std::string decoded(state.string_pool[i]);
+            uint64_t h = hashes[i];
+            uint32_t len = static_cast<uint32_t>(decoded.size());
+            size_t off = offsets[i];
+            for (size_t b = 0; b < 4; ++b) {
+                blob[off + b] = static_cast<unsigned char>((h >> (8 * b)) & 0xFF);
+                blob[off + 8 + b] = static_cast<unsigned char>((len >> (8 * b)) & 0xFF);
+            }
+            blob[off + 4] = static_cast<unsigned char>(CLX_STRING_MARK_STATIC);
+            for (size_t b = 0; b < decoded.size(); ++b)
+                blob[off + 16 + b] = static_cast<unsigned char>(decoded[b]);
+        }
+
+        out << "alignas(16) static char _cstr_blob[] =\n";
+        std::string lit_line;
+        for (size_t b = 0; b + 1 < blob_size; ++b) {
+            unsigned char c = blob[b];
+            if (c >= 0x20 && c < 0x7F && c != '"' && c != '\\') {
+                lit_line += static_cast<char>(c);
+            } else {
+                char esc[5] = { '\\', static_cast<char>('0' + ((c >> 6) & 7)), static_cast<char>('0' + ((c >> 3) & 7)),
+                    static_cast<char>('0' + (c & 7)), 0 };
+                lit_line += esc;
+            }
+            if (lit_line.size() >= 300) {
+                out << "    \"" << lit_line << "\"\n";
+                lit_line.clear();
+            }
+        }
+        if (!lit_line.empty())
+            out << "    \"" << lit_line << "\"\n";
+        out << "    ;\n";
+
+        std::vector<size_t> slot_offsets(cap, 0);
+        for (size_t i = 0; i < n; ++i)
+            slot_offsets[slot_assignments[i]] = offsets[i] + 16;
+        out << "static const clx::StringPool::Slot _cstr_slots[" << cap << "] = {\n";
+        for (size_t s = 0; s < cap; ++s) {
+            if (slot_offsets[s] == 0)
+                out << "    {nullptr},\n";
+            else
+                out << "    { _cstr_blob + " << slot_offsets[s] << " },\n";
+        }
+        out << "};\n";
+
+        cstr_adopt = "    L->string_pool.adopt(_cstr_slots, " + std::to_string(cap) + ", " + std::to_string(n) + ");\n";
+        for (size_t i = 0; i < n; ++i)
+            cstr_adopt += "    cstr_[" + std::to_string(i) + "] = clx::LValue(_cstr_blob + "
+                + std::to_string(offsets[i] + 16) + ");\n";
+    }
+
+    if (c_linkage) {
+        out << "extern \"C\" CLX_API int clx_module_abi(void) { return 1; }\n\n";
+        out << "extern \"C\" ";
+    }
     out << "CLX_API clx::LValue luaopen_" << module_name << "(clx::LState* L) {\n";
     out << "    clx::Frame<16> _fr(L);\n";
     out << "    clx::LValue _ENV(clx::ValueType::Table, L->_G);\n";
@@ -830,44 +1008,12 @@ void CodeEmitter::emit(uint32_t root_node, std::string_view module_name) {
         out << "    clx::StringBuilder sb_" << sb_name << ";\n";
     }
 
-    if (!state.string_pool.empty()) {
-        size_t n = state.string_pool.size();
-        size_t cap = 64;
-        while (cap < n * 2)
-            cap *= 2;
-        out << "    L->string_pool.reserve(" << cap << ");\n";
-
-        std::vector<uint8_t> occupied(cap, 0);
-        std::vector<size_t> slot_assignments(n);
-        size_t mask = cap - 1;
-
-        for (size_t i = 0; i < n; ++i) {
-            auto &s = state.string_pool[i];
-            std::string decoded(s);
-            uint64_t h = (decoded.length() <= 8) ? swar_hash_8(decoded.data(), decoded.length())
-                                                 : wyhash_str(decoded.data(), decoded.length());
-            size_t idx = h & mask;
-            while (occupied[idx])
-                idx = (idx + 1) & mask;
-            occupied[idx] = 1;
-            slot_assignments[i] = idx;
-        }
-
-        out << "    static const clx::StringPool::PrecomputedEntry _cstr_all[" << n << "] = {\n";
-        for (size_t i = 0; i < n; ++i) {
-            auto &s = state.string_pool[i];
-            std::string decoded(s);
-            uint64_t h = (decoded.length() <= 8) ? swar_hash_8(decoded.data(), decoded.length())
-                                                 : wyhash_str(decoded.data(), decoded.length());
-            out << "        {\"" << cpp_escape(decoded) << "\", " << (unsigned int)decoded.length() << ", " << h
-                << "ULL, " << (unsigned int)slot_assignments[i] << "},\n";
-        }
-        out << "    };\n";
-        out << "    L->string_pool.bulk_fill_precomputed(_cstr_all, " << n << ");\n";
-
-        for (size_t i = 0; i < n; ++i) {
-            out << "    cstr_[" << i << "] = clx::LValue(L->string_pool.slots[" << slot_assignments[i] << "].baked);\n";
-        }
+    out << cstr_adopt;
+    for (const auto &block : ctx.extern_blocks) {
+        if (block.is_local)
+            continue;
+        for (const auto &name : block.names)
+            out << "    clx::set_function(L, _ENV, \"" << name << "\", " << name << ");\n";
     }
 
     if (!ctx.nodes.empty()) {
@@ -894,6 +1040,9 @@ void CodeEmitter::emit_node(uint32_t node_idx) {
     switch (node.type) {
     case NodeType::IntrinsicCall:
         emitIntrinsicCall(node, node_idx);
+        break;
+    case NodeType::ExternFunction:
+        emitExternFunction(node, node_idx);
         break;
     case NodeType::CallExpression:
         emitCallExpression(node, node_idx);

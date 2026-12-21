@@ -73,6 +73,124 @@ void CodeEmitter::emit_param_root(std::string_view lua_name, std::string_view cp
     out << "_fr.push(l_" << cpp_name << ");\n";
 }
 
+//------------------ type_tag_uses_ok: every use of a type() local is an equality test against a type name
+static bool type_tag_uses_ok(const ASTContext &ctx, uint32_t idx, std::string_view name) {
+    if (idx == 0xFFFFFFFF || idx >= ctx.nodes.size())
+        return true;
+    const auto &n = ctx.nodes[idx];
+    auto ident_is = [&](uint32_t i) -> bool {
+        if (i >= ctx.nodes.size() || ctx.nodes[i].type != NodeType::Identifier)
+            return false;
+        const auto &id = ctx.nodes[i].as.ident;
+        return !id.is_global && !id.is_captured && std::string_view(id.name, id.length) == name;
+    };
+    auto literal_is_type = [&](uint32_t i) -> bool {
+        if (i >= ctx.nodes.size() || ctx.nodes[i].type != NodeType::String)
+            return false;
+        return type_tag_mask(std::string_view(ctx.nodes[i].as.string.text, ctx.nodes[i].as.string.length)) != 0;
+    };
+    auto recurse = [&](uint32_t i) { return type_tag_uses_ok(ctx, i, name); };
+    auto walk_list = [&](uint32_t first, uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!recurse(ctx.block_statements[first + i]))
+                return false;
+        }
+        return true;
+    };
+
+    switch (n.type) {
+    case NodeType::Identifier: {
+        std::string_view nm(n.as.ident.name, n.as.ident.length);
+        return nm != name || n.as.ident.is_global;
+    }
+    case NodeType::Number:
+    case NodeType::Integer:
+    case NodeType::String:
+    case NodeType::TrueLiteral:
+    case NodeType::FalseLiteral:
+    case NodeType::NilLiteral:
+    case NodeType::LabelStatement:
+    case NodeType::GotoStatement:
+    case NodeType::BreakStatement:
+    case NodeType::Vararg:
+        return true;
+    case NodeType::FunctionDef:
+        return false;
+    case NodeType::Block:
+        return walk_list(n.as.block.first_statement, n.as.block.count);
+    case NodeType::CallExpression:
+        return recurse(n.as.call_expr.target) && walk_list(n.as.call_expr.first_arg, n.as.call_expr.arg_count);
+    case NodeType::IntrinsicCall:
+        return walk_list(n.as.intrinsic_call.first_arg, n.as.intrinsic_call.arg_count);
+    case NodeType::GenericForStatement: {
+        for (uint32_t i = 0; i < n.as.generic_for.var_count; ++i) {
+            if (ident_is(ctx.block_statements[n.as.generic_for.first_var + i]))
+                return false;
+        }
+        return walk_list(n.as.generic_for.first_iter, n.as.generic_for.iter_count)
+            && recurse(n.as.generic_for.body_block);
+    }
+    case NodeType::TableAccess:
+        return recurse(n.as.table_access.table) && recurse(n.as.table_access.key);
+    case NodeType::BinaryOp: {
+        int op = n.as.bin_op.op;
+        if (op == static_cast<int>(BinaryOp::Eq) || op == static_cast<int>(BinaryOp::Ne)) {
+            uint32_t l = unwrap_parens(ctx, n.as.bin_op.left);
+            uint32_t r = unwrap_parens(ctx, n.as.bin_op.right);
+            if ((ident_is(l) && literal_is_type(r)) || (ident_is(r) && literal_is_type(l)))
+                return true;
+        }
+        return recurse(n.as.bin_op.left) && recurse(n.as.bin_op.right);
+    }
+    case NodeType::UnaryOp:
+        return recurse(n.as.unary_op.expr);
+    case NodeType::ParenExpression:
+        return recurse(n.as.paren_expr.expr);
+    case NodeType::LocalDecl:
+        return walk_list(n.as.local_decl.first_value, n.as.local_decl.value_count);
+    case NodeType::GlobalDeclStatement:
+        return walk_list(n.as.global_decl.first_value, n.as.global_decl.value_count);
+    case NodeType::Assignment:
+        for (uint32_t i = 0; i < n.as.assign.target_count; ++i) {
+            if (!recurse(ctx.block_statements[n.as.assign.first_target + i]))
+                return false;
+        }
+        return walk_list(n.as.assign.first_value, n.as.assign.value_count);
+    case NodeType::IfStatement:
+        return recurse(n.as.if_stmt.condition) && recurse(n.as.if_stmt.then_block)
+            && recurse(n.as.if_stmt.else_block);
+    case NodeType::WhileStatement:
+        return recurse(n.as.while_stmt.condition) && recurse(n.as.while_stmt.body_block);
+    case NodeType::RepeatStatement:
+        return recurse(n.as.repeat_stmt.body_block) && recurse(n.as.repeat_stmt.condition);
+    case NodeType::ForStatement:
+        return !ident_is(n.as.for_stmt.var_ident) && recurse(n.as.for_stmt.start_expr)
+            && recurse(n.as.for_stmt.limit_expr)
+            && (n.as.for_stmt.step_expr == 0xFFFFFFFF || recurse(n.as.for_stmt.step_expr))
+            && recurse(n.as.for_stmt.body_block);
+    case NodeType::DoStatement:
+        return recurse(n.as.do_stmt.body_block);
+    case NodeType::TableConstructor:
+        return walk_list(n.as.table_cons.first_item, n.as.table_cons.count * 2);
+    case NodeType::ReturnStatement:
+        return walk_list(n.as.return_stmt.first_value, n.as.return_stmt.value_count);
+    default:
+        return false;
+    }
+}
+
+//------------------ type_tag_local_ok: a local type() result can stay a ValueType tag for its whole lifetime
+static bool type_tag_local_ok(
+    const ASTContext &ctx, const AnalysisState &state, uint32_t decl_node, std::string_view name, uint32_t body_idx) {
+    if (state.reassigned_vars.count(name) || state.string_builders.count(name) || state.hoisted_locals.count(name))
+        return false;
+    if (std::find(state.native_numbers.begin(), state.native_numbers.end(), name) != state.native_numbers.end())
+        return false;
+    if (state.struct_locals.find({ owner_of_node(state, decl_node), std::string(name) }) != state.struct_locals.end())
+        return false;
+    return type_tag_uses_ok(ctx, body_idx, name);
+}
+
 //------------------ emitAssignmentLike: dispatches GlobalDeclStatement, LocalDecl, and Assignment.
 void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
     if (node.type == NodeType::GlobalDeclStatement && node.as.global_decl.is_wildcard)
@@ -114,13 +232,106 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
     //------------------ single_adopt: one target fed by one trailing call, adopted by the shared runtime helper
     bool single_adopt = t_count == 1 && v_count == 1 && last_is_call && tuple_fill_n == 0
         && ctx.nodes[ctx.block_statements[first_v]].type == NodeType::CallExpression;
+    //------------------ one plain local gets one value: no temporary root slot is needed because the value is stored (or its slot pushed) before any further allocation can run
+    bool _plain_local_single = false;
+    if (t_count == 1 && v_count == 1 && !is_global && (!last_is_call || single_adopt)) {
+        uint32_t _pti = ctx.block_statements[first_t];
+        if (_pti < ctx.nodes.size()) {
+            const auto &_pnode = ctx.nodes[_pti];
+            if (_pnode.type == NodeType::Identifier && !_pnode.as.ident.is_global && !_pnode.as.ident.is_captured
+                && _pnode.as.ident.attr != clx::Attribute::Close) {
+                std::string_view _pn(_pnode.as.ident.name, _pnode.as.ident.length);
+                bool _pbox = false;
+                bool _ploc = is_local || this->is_local(_pn, _pbox);
+                if (_ploc && !_pbox && _pn != "_ENV" && !state.hoisted_locals.count(std::string(_pn)))
+                    _plain_local_single = true;
+            }
+        }
+    }
 
     if (is_local && t_count == 1 && v_count == 1) {
         uint32_t _dt = ctx.block_statements[first_t];
         uint32_t _dv = ctx.block_statements[first_v];
+        if (_dt < ctx.nodes.size() && _dv < ctx.nodes.size() && ctx.nodes[_dt].type == NodeType::Identifier
+            && !ctx.nodes[_dt].as.ident.is_global && !ctx.nodes[_dt].as.ident.is_captured
+            && ctx.nodes[_dt].as.ident.attr != clx::Attribute::Close
+            && ctx.nodes[_dv].type == NodeType::IntrinsicCall
+            && strcmp(ctx.nodes[_dv].as.intrinsic_call.cname, "__clx_type") == 0
+            && ctx.nodes[_dv].as.intrinsic_call.arg_count == 1) {
+            std::string_view _tn(ctx.nodes[_dt].as.ident.name, ctx.nodes[_dt].as.ident.length);
+            uint32_t _body = state.current_func_body != 0xFFFFFFFF ? state.current_func_body : node_idx;
+            if (!name_shadows(_tn) && type_tag_local_ok(ctx, state, node_idx, _tn, _body)) {
+                out << "clx::ValueType l_" << _tn << " = (";
+                emit_node(ctx.block_statements[ctx.nodes[_dv].as.intrinsic_call.first_arg]);
+                out << ").type;\n";
+                locals.push_back({ _tn, false });
+                locals.back().is_type_tag = true;
+                return;
+            }
+        }
+        if (_dt < ctx.nodes.size() && _dv < ctx.nodes.size() && ctx.nodes[_dt].type == NodeType::Identifier
+            && !ctx.nodes[_dt].as.ident.is_global && ctx.nodes[_dv].type == NodeType::TableAccess) {
+            const auto &_eta = ctx.nodes[_dv].as.table_access;
+            std::string_view _ebn;
+            if (_eta.table < ctx.nodes.size() && ctx.nodes[_eta.table].type == NodeType::Identifier)
+                _ebn = std::string_view(ctx.nodes[_eta.table].as.ident.name, ctx.nodes[_eta.table].as.ident.length);
+            uint32_t _eowner = owner_of_node(state, node_idx);
+            std::string_view _edn(ctx.nodes[_dt].as.ident.name, ctx.nodes[_dt].as.ident.length);
+            auto _ebit = state.struct_array_bindings.find({ _eowner, std::string(_ebn) });
+            auto _eeit = state.struct_array_elems.find({ _eowner, std::string(_edn) });
+            if (!_ebn.empty() && _ebit != state.struct_array_bindings.end()
+                && _eeit != state.struct_array_elems.end()) {
+                auto _eait = state.struct_arrays.find(_ebit->second);
+                if (_eait != state.struct_arrays.end()) {
+                    const StructArray &_esa = _eait->second;
+                    out << "#line " << node.line << " \"" << ctx.filename << "\"\n";
+                    out << _esa.shape_name << "* l_" << _edn << " = ([&]() -> " << _esa.shape_name << "* { ";
+                    if (clx::is_purely_integer_expr(ctx, state, _eta.key)) {
+                        out << "int64_t _k = static_cast<int64_t>(";
+                        emit_native(_eta.key);
+                        out << "); if (static_cast<uint64_t>(_k - 1) >= static_cast<uint64_t>(" << _esa.length
+                            << ")) clx::throw_index_error(L, clx::LValue()); return &" << _esa.cpp_name
+                            << "[static_cast<size_t>(_k) - 1]; })();\n";
+                    } else {
+                        out << "double _d = static_cast<double>(";
+                        emit_native(_eta.key);
+                        out << "); if (!(_d >= 1.0) || !(_d <= " << _esa.length
+                            << ".0) || _d != std::floor(_d)) clx::throw_index_error(L, clx::LValue()); return &"
+                            << _esa.cpp_name << "[static_cast<size_t>(_d) - 1]; })();\n";
+                    }
+                    locals.push_back({ _edn, false });
+                    return;
+                }
+            }
+        }
         if (_dt < ctx.nodes.size() && ctx.nodes[_dt].type == NodeType::Identifier && !ctx.nodes[_dt].as.ident.is_global
             && _dv < ctx.nodes.size() && ctx.nodes[_dv].type == NodeType::TableConstructor) {
             std::string_view _dn(ctx.nodes[_dt].as.ident.name, ctx.nodes[_dt].as.ident.length);
+            auto _abit = state.struct_array_bindings.find({ owner_of_node(state, node_idx), std::string(_dn) });
+            if (_abit != state.struct_array_bindings.end()) {
+                auto _aait = state.struct_arrays.find(_abit->second);
+                if (_aait != state.struct_arrays.end() && _aait->second.decl_node == node_idx) {
+                    const StructArray &_sa = _aait->second;
+                    const auto &_tcx = ctx.nodes[_dv].as.table_cons;
+                    out << "#line " << node.line << " \"" << ctx.filename << "\"\n";
+                    for (uint32_t _ei = 0; _ei < _sa.length && _ei < _tcx.count; ++_ei) {
+                        uint32_t _ecall = ctx.block_statements[_tcx.first_item + _ei * 2 + 1];
+                        if (_ecall >= ctx.nodes.size() || ctx.nodes[_ecall].type != NodeType::CallExpression)
+                            continue;
+                        const auto &_ece = ctx.nodes[_ecall].as.call_expr;
+                        out << _sa.cpp_name << "[" << _ei << "] = " << _sa.shape_name << "{";
+                        for (size_t _fi = 0; _fi < _sa.fields.size(); ++_fi) {
+                            if (_fi)
+                                out << ", ";
+                            uint32_t _earg = ctx.block_statements[_ece.first_arg + _sa.field_param[_fi]];
+                            out << (_sa.kinds[_fi] == FieldKind::Int ? "static_cast<int64_t>(" : "static_cast<double>(");
+                            emit_native(_earg);
+                            out << ")";
+                        }
+                        out << "};\n";
+                    }
+                }
+            }
             auto _dsit = state.struct_locals.find({ owner_of_node(state, node_idx), std::string(_dn) });
             if (_dsit != state.struct_locals.end()) {
                 const StructLocal &_sl = _dsit->second;
@@ -245,8 +456,8 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                 emit_native(ctx.block_statements[first_v]);
                 out << ";\n";
                 out << "bool _rhsf_" << node_idx << " = (" << rhs_flag_text << ");\n";
-                out << "int64_t _rhsi_" << node_idx << " = _rhsf_" << node_idx << " ? (int64_t)("
-                    << int_value_expr(ctx.block_statements[first_v], 1) << ") : 0;\n";
+                out << "int64_t _rhsi_" << node_idx << " = "
+                    << int_shadow_expr(ctx.block_statements[first_v], "_rhsf_" + std::to_string(node_idx)) << ";\n";
             }
             if (!state.hoisted_locals.count(single_name)) {
                 if (is_int_single) {
@@ -272,8 +483,8 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
             } else
                 out << "0.0";
             out << ";\n";
-            locals.push_back({ single_name, false });
-
+                        locals.push_back({ single_name, false });
+            locals.back().is_native_int = is_int_single;
             if (!is_int_single) {
                 locals.back().has_intf = true;
                 locals.back().has_ii = true;
@@ -283,8 +494,8 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                         out << "_ii_l_" << single_name << " = _rhsi_" << node_idx << ";\n";
                     } else {
                         out << "_intf_l_" << single_name << " = (" << rhs_flag_text << ");\n";
-                        out << "_ii_l_" << single_name << " = _intf_l_" << single_name << " ? (int64_t)("
-                            << int_value_expr(ctx.block_statements[first_v], 1) << ") : 0;\n";
+                        out << "_ii_l_" << single_name << " = "
+                            << int_shadow_expr(ctx.block_statements[first_v], "_intf_l_" + std::string(single_name)) << ";\n";
                     }
                 } else {
                     out << "_intf_l_" << single_name << " = false;\n";
@@ -364,8 +575,8 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                                     out << ";\n_intf_l_" << single_name << " = ("
                                         << int_flag_expr(ctx.block_statements[first_v], 1) << ")";
                                     if (it->has_ii) {
-                                        out << ";\n_ii_l_" << single_name << " = ("
-                                            << int_value_expr(ctx.block_statements[first_v], 1) << ")";
+                                        out << ";\n_ii_l_" << single_name << " = "
+                                            << int_shadow_expr(ctx.block_statements[first_v], "_intf_l_" + std::string(single_name));
                                         out << ";\nl_" << single_name << " = clx::sync_int_view(l_" << single_name
                                             << ", _ii_l_" << single_name << ", _intf_l_" << single_name << ")";
                                     }
@@ -410,9 +621,10 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                             }
 
                             if (is_fast) {
+                                out << "auto _impl_" << name << " = std::make_shared<clx::CFunctionType>();\n";
                                 emit_fast_variant(name, v_idx);
 
-                                out << "auto _impl_" << name
+                                out << "*_impl_" << name
                                     << " = [=](clx::LState* L, const clx::LValue* args, size_t arg_count) -> "
                                        "clx::MultiValue {\n    clx::Frame<16> _fr(L);\n";
                                 if (state.int_returning_funcs.count(name)) {
@@ -447,23 +659,25 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                                 else
                                     out << "))));\n";
                                 out << "};\n";
-                                std::string cells_b = gc_cells_arg(std::string(name));
+                                std::string cells_b = gc_cells_arg(std::string(name), v_idx);
                                 out << "#line " << ctx.nodes[v_idx].line << " \"" << ctx.filename << "\"\n";
-                                out << "clx::LValue l_" << name << " = L->create_closure(_impl_" << name
+                                out << "clx::LValue l_" << name << " = L->create_closure_lua(*_impl_" << name
                                     << ", static_cast<clx::LTable*>(" << env_cpp() << ".as_pointer())"
-                                    << (cells_b.empty() ? "" : ", " + cells_b) << ");\n";
+                                    << (cells_b.empty() ? "" : ", " + cells_b);
+                                if (function_fast_unwind_safe(v_idx))
+                                    out << ", true";
+                                out << ");\n";
                                 out << "_fr.push(l_" << name << ");\n";
                                 locals.push_back({ name, false });
                                 state.fast_callables.insert(name);
                             } else {
+                                out << "auto _impl_" << name << " = std::make_shared<clx::CFunctionType>();\n";
                                 if (mixed) {
                                     emit_fast_variant(name, v_idx);
                                     state.fast_callables.insert(name);
                                 }
                                 out << "clx::LValue l_" << name << ";\n";
-                                out << "auto l_" << name << "_cell = std::make_shared<clx::LValue>();\n";
-                                out << "auto _impl_" << name
-                                    << " = std::make_shared<clx::CFunctionType>();\n";
+                                out << "auto l_" << name << "_cell = clx::make_upvalue(clx::LValue());\n";
                                 std::string saved_raw_cell = state.raw_lambda_cell;
                                 state.raw_lambda_cell = std::string(name);
                                 if (state.string_builders.count(name) && !state.module_string_builders.count(name)) {
@@ -483,11 +697,14 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                                 state.raw_lambda_cell = saved_raw_cell;
                                 state.ref_capture.clear();
                                 out << ";\n";
-                                std::string cells_c = gc_cells_arg(std::string(name));
+                                std::string cells_c = gc_cells_arg(std::string(name), v_idx);
                                 out << "#line " << ctx.nodes[v_idx].line << " \"" << ctx.filename << "\"\n";
-                                out << "l_" << name << " = L->create_closure(*_impl_" << name
+                                out << "l_" << name << " = L->create_closure_lua(*_impl_" << name
                                     << ", static_cast<clx::LTable*>(" << env_cpp() << ".as_pointer())"
-                                    << (cells_c.empty() ? "" : ", " + cells_c) << ");\n";
+                                    << (cells_c.empty() ? "" : ", " + cells_c);
+                                if (function_fast_unwind_safe(v_idx))
+                                    out << ", true";
+                                out << ");\n";
                                 out << "clx::upval_store(l_" << name << "_cell, l_" << name << ");\n";
                                 out << "_fr.push(l_" << name << ");\n";
                             }
@@ -639,8 +856,8 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                                 if (hv_native) {
                                     out << "_intf_l_" << name << " = ("
                                         << int_flag_expr(ctx.block_statements[first_v], 1) << ");\n";
-                                    out << "_ii_l_" << name << " = _intf_l_" << name << " ? (int64_t)("
-                                        << int_value_expr(ctx.block_statements[first_v], 1) << ") : 0;\n";
+                                    out << "_ii_l_" << name << " = "
+                                        << int_shadow_expr(ctx.block_statements[first_v], "_intf_l_" + std::string(name)) << ";\n";
                                     out << "l_" << name << " = clx::sync_int_view(l_" << name << ", _ii_l_" << name
                                         << ", _intf_l_" << name << ");\n";
                                 }
@@ -782,9 +999,10 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                             }
 
                             if (is_fast) {
+                                out << "auto _impl_" << name << " = std::make_shared<clx::CFunctionType>();\n";
                                 emit_fast_variant(name, v_idx);
 
-                                out << "auto _impl_" << name
+                                out << "*_impl_" << name
                                     << " = [=](clx::LState* L, const clx::LValue* args, size_t arg_count) -> "
                                        "clx::MultiValue {\n    clx::Frame<16> _fr(L);\n";
                                 if (state.int_returning_funcs.count(name)) {
@@ -821,11 +1039,12 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                                 out << "};\n";
                                 state.fast_callables.insert(name);
                             } else {
+                                out << "auto _impl_" << name << " = std::make_shared<clx::CFunctionType>();\n";
                                 if (mixed) {
                                     emit_fast_variant(name, v_idx);
                                     state.fast_callables.insert(name);
                                 }
-                                out << "auto _impl_" << name << " = ";
+                                out << "*_impl_" << name << " = ";
                                 uint32_t _prev_gbf = state.generic_body_func;
                                 if (mixed)
                                     state.generic_body_func = v_idx;
@@ -837,16 +1056,23 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                             }
 
                             state.direct_callables.insert(name);
-                            std::string _gc_cells_d = gc_cells_arg(std::string(name));
-                            if (is_boxed)
-                                out << "clx::upval_store(l_" << name << ", L->create_closure(_impl_" << name
+                            std::string _gc_cells_d = gc_cells_arg(std::string(name), v_idx);
+                            bool _d_fast_safe = function_fast_unwind_safe(v_idx);
+                            if (is_boxed) {
+                                out << "clx::upval_store(l_" << name << ", L->create_closure_lua(*_impl_" << name
                                     << ", static_cast<clx::LTable*>(" << env_cpp() << ".as_pointer())"
-                                    << (_gc_cells_d.empty() ? "" : ", " + _gc_cells_d) << "));\n";
-                            else
+                                    << (_gc_cells_d.empty() ? "" : ", " + _gc_cells_d);
+                                if (_d_fast_safe)
+                                    out << ", true";
+                                out << "));\n";
+                            } else
                                 out << "#line " << ctx.nodes[v_idx].line << " \"" << ctx.filename << "\"\n";
-                            out << "l_" << name << " = L->create_closure(_impl_" << name
+                            out << "l_" << name << " = L->create_closure_lua(*_impl_" << name
                                 << ", static_cast<clx::LTable*>(" << env_cpp() << ".as_pointer())"
-                                << (_gc_cells_d.empty() ? "" : ", " + _gc_cells_d) << ");\n";
+                                << (_gc_cells_d.empty() ? "" : ", " + _gc_cells_d);
+                            if (_d_fast_safe)
+                                out << ", true";
+                            out << ");\n";
                             {
                                 size_t _sfi2 = state.string_pool_index.at(name);
                                 out << "L->_G->settable(cstr_[" << _sfi2 << "], "
@@ -950,8 +1176,8 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                                         out << "_intf_l_" << name << " = ("
                                             << int_flag_expr(ctx.block_statements[first_v], 1) << ");\n";
                                         if (it->has_ii) {
-                                            out << "_ii_l_" << name << " = _intf_l_" << name << " ? (int64_t)("
-                                                << int_value_expr(ctx.block_statements[first_v], 1) << ") : 0;\n";
+                                            out << "_ii_l_" << name << " = "
+                                                << int_shadow_expr(ctx.block_statements[first_v], "_intf_l_" + std::string(name)) << ";\n";
                                             out << "l_" << name << " = clx::sync_int_view(l_" << name << ", _ii_l_"
                                                 << name << ", _intf_l_" << name << ");\n";
                                         }
@@ -1020,6 +1246,29 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                 }
             }
 
+            if (!t_name.empty() && v_count > 0 && t_node.as.table_access.key < ctx.nodes.size()
+                && ctx.nodes[t_node.as.table_access.key].type == NodeType::String) {
+                uint32_t _efi = 0;
+                const StructArrayElem *_ee = struct_array_elem_field(
+                    ctx, state, owner_of_node(state, node_idx), t_name, t_node.as.table_access.key, _efi);
+                if (_ee) {
+                    uint32_t _wv = ctx.block_statements[first_v];
+                    bool _int_field = _efi < _ee->kinds.size() && _ee->kinds[_efi] == FieldKind::Int;
+                    out << "l_" << t_name << "->" << _ee->fields[_efi] << " = ";
+                    if (!yields_number(ctx, state, _wv, nullptr, state.current_fast_func)) {
+                        out << "(";
+                        emit_node(_wv);
+                        out << ")" << (_int_field ? ".as_integer()" : ".as_number()");
+                    } else {
+                        out << (_int_field ? "static_cast<int64_t>(" : "static_cast<double>(");
+                        emit_native(_wv);
+                        out << ")";
+                    }
+                    out << ";\n";
+                    return;
+                }
+            }
+
             if (v_count == 1) {
                 uint32_t v_idx = ctx.block_statements[first_v];
                 if (v_idx < ctx.nodes.size() && ctx.nodes[v_idx].type == NodeType::BinaryOp) {
@@ -1076,10 +1325,10 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
 
             std::string _hpt = hoisted_table_ptr(t_node.as.table_access.table);
             if (!t_name.empty() && state.pure_numeric_arrays.count(t_name)) {
-                out << "{ size_t _n = static_cast<size_t>(";
+                out << "{ size_t _n = clx::pure_array_write_index(L, static_cast<double>(";
                 emit_native(t_node.as.table_access.key);
-                out << "); if (_n > l_" << t_name << ".size()) l_" << t_name << ".resize(_n); l_" << t_name
-                    << "[_n - 1] = ";
+                out << ")); if (_n >= l_" << t_name << ".size()) l_" << t_name << ".resize(_n + 1); l_" << t_name
+                    << "[_n] = ";
                 if (v_count > 0) {
                     uint32_t v_idx = ctx.block_statements[first_v];
                     if (ctx.nodes[v_idx].type == NodeType::TrueLiteral)
@@ -1188,10 +1437,18 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                         out << "; if (_b.type != clx::ValueType::Table) clx::throw_index_error(L, _b);";
                         out << " clx::LTable* _t = static_cast<clx::LTable*>(_b.as_pointer());";
                     }
-                    //------------------ the key is only known to be a number: a non-integral, non-positive or huge value takes the generic store
-                    out << " double _kd = static_cast<double>(";
-                    emit_native(k_idx);
-                    out << "); size_t _k = clx::array_key(_kd); if (_k != 0 && !clx::table_has_newindex(L, _t) && _k - 1 < _t->array_size) { clx::LValue _sv = ";
+                    //------------------ an integer key takes the slot guard directly: uint64_t(k - 1) rejects zero, negatives and huge keys
+                    std::string _iv = int_key_expr(k_idx);
+                    std::string _fk = _iv.empty() ? numeric_key_expr(k_idx, "_kd") : std::string("clx::LValue(_ki)");
+                    if (!_iv.empty()) {
+                        out << " int64_t _ki = " << _iv
+                            << "; size_t _k = static_cast<size_t>(_ki); if (static_cast<uint64_t>(_ki - 1) < _t->array_size && "
+                               "!clx::table_has_newindex(L, _t)) { clx::LValue _sv = ";
+                    } else {
+                        out << " double _kd = static_cast<double>(";
+                        emit_native(k_idx);
+                        out << "); size_t _k = clx::array_key(_kd); if (_k != 0 && !clx::table_has_newindex(L, _t) && _k - 1 < _t->array_size) { clx::LValue _sv = ";
+                    }
                     if (v_count > 0)
                         emit_node(ctx.block_statements[first_v]);
                     else
@@ -1203,7 +1460,7 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                     out << "; _t->array[_k - 1] = _sv.val; _t->array_types[_k - 1] = _sv.type; "
                            "clx::table_hint_on_array_write(_t, _k - 1, _sv.type); } else "
                            "clx::table_set(L, clx::LValue(clx::ValueType::Table, _t), "
-                        << numeric_key_expr(k_idx, "_kd") << ", ";
+                        << _fk << ", ";
                     if (v_count > 0)
                         emit_node(ctx.block_statements[first_v]);
                     else
@@ -1224,7 +1481,6 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                             if (_it != state.numeric_table_fields.end() && _it->second.count(_kn))
                                 is_known_field = true;
                         }
-                        int _cs_i = -1;
                         size_t _cstr_idx = state.string_pool_index.at(
                             std::string_view(ctx.nodes[kt].as.string.text, ctx.nodes[kt].as.string.length));
                         if (is_known_field) {
@@ -1237,14 +1493,15 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                                 out << "clx::LValue()";
                             out << ");\n";
                         } else {
-                            out << "clx::table_set(L, ";
+                            uint32_t _fsid = field_site_seq++;
+                            out << "{ static thread_local clx::LTableFieldSite _fs" << _fsid << "{}; clx::table_set(L, ";
                             emit_node(t_node.as.table_access.table);
                             out << ", cstr_[" << _cstr_idx << "], ";
                             if (v_count > 0)
                                 emit_node(ctx.block_statements[first_v]);
                             else
                                 out << "clx::LValue()";
-                            out << ");\n";
+                            out << ", &_fs" << _fsid << "); }\n";
                         }
                     } else {
                         if (v_count == 1) {
@@ -1344,24 +1601,29 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
         return;
     }
 
+    bool _single_emit = false;
     if (last_is_call && tuple_fill_n == 0) {
         bool _mret_hoisted = false;
         for (uint32_t _j = 0; _j < t_count; ++_j) {
             uint32_t _t_idx = ctx.block_statements[first_t + _j];
+            if (_t_idx >= ctx.nodes.size() || ctx.nodes[_t_idx].type != NodeType::Identifier)
+                continue;
             std::string_view _nm(ctx.nodes[_t_idx].as.ident.name, ctx.nodes[_t_idx].as.ident.length);
             if (state.hoisted_locals.count(_nm)) {
                 _mret_hoisted = true;
                 break;
             }
         }
-        if (!_mret_hoisted)
+        _single_emit = single_adopt && !_mret_hoisted;
+        if (!_mret_hoisted && !_single_emit)
             out << "clx::MultiValue _mret_" << node_idx << ";\n";
     }
 
     std::vector<bool> tmp_is_native(v_count, false);
     std::vector<bool> tmp_is_integer(v_count, false);
     if (v_count > 0) {
-        out << "size_t _rg_base_" << node_idx << " = _fr.mark();\n";
+        if (!_plain_local_single)
+            out << "size_t _rg_base_" << node_idx << " = _fr.mark();\n";
         for (size_t i = 0; i < v_count; ++i) {
             uint32_t v_idx = ctx.block_statements[first_v + i];
 
@@ -1440,10 +1702,13 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                             out << ";\n";
                         }
 
-                        std::string cells_e = gc_cells_arg(std::string(fname));
-                        out << "clx::LValue _tmp_" << node_idx << "_" << i << " = L->create_closure(_impl_" << fname
+                        std::string cells_e = gc_cells_arg(std::string(fname), v_idx);
+                        out << "clx::LValue _tmp_" << node_idx << "_" << i << " = L->create_closure_lua(_impl_" << fname
                             << ", static_cast<clx::LTable*>(" << env_cpp() << ".as_pointer())"
-                            << (cells_e.empty() ? "" : ", " + cells_e) << ");\n";
+                            << (cells_e.empty() ? "" : ", " + cells_e);
+                        if (function_fast_unwind_safe(v_idx))
+                            out << ", true";
+                        out << ");\n";
                         out << "_fr.push(_tmp_" << node_idx << "_" << i << ");\n";
                         state.direct_callables.insert(fname);
                         intercepted = true;
@@ -1455,6 +1720,20 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                 continue;
 
             if (i == v_count - 1 && last_is_call) {
+                if (_single_emit) {
+                    out << "clx::CallAdopt _ad_" << node_idx << ";\n";
+                    out << "_ad_" << node_idx << ".value = ";
+                    bool _saved_mv = state.expect_multivalue;
+                    state.expect_multivalue = false;
+                    emit_node(v_idx);
+                    state.expect_multivalue = _saved_mv;
+                    out << ";\n";
+                    out << "_ad_" << node_idx << ".is_int = (_ad_" << node_idx << ".value.type == clx::ValueType::Int64);\n";
+                    out << "_ad_" << node_idx << ".i64 = _ad_" << node_idx << ".is_int ? _ad_" << node_idx
+                        << ".value.val.payload.i64 : 0;\n";
+                    if (!_plain_local_single)
+                        out << "_fr.push(_ad_" << node_idx << ".value);\n";
+                } else {
                 if (tuple_fill_n > 0) {
                     const auto &ce = ctx.nodes[v_idx].as.call_expr;
                     std::string_view _tfn(ctx.nodes[ce.target].as.ident.name, ctx.nodes[ce.target].as.ident.length);
@@ -1497,6 +1776,7 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                 out << "for (size_t _rg_mri = 0; _rg_mri < _mret_" << node_idx << ".count; ++_rg_mri) {\n";
                 out << "_fr.push(_mret_" << node_idx << "[_rg_mri]);\n";
                 out << "}\n";
+                }
                 }
             } else {
                 bool t_is_n = false;
@@ -1553,11 +1833,13 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                     out << "clx::LValue _tmp_" << node_idx << "_" << i << " = ";
                     emit_node(v_idx);
                     out << ";\n";
-                    out << "_fr.push(_tmp_" << node_idx << "_" << i << ");\n";
+                    if (!_plain_local_single)
+                        out << "_fr.push(_tmp_" << node_idx << "_" << i << ");\n";
                 }
             }
         }
-        out << "size_t _rg_mid_" << node_idx << " = _fr.mark();\n";
+        if (!_plain_local_single)
+            out << "size_t _rg_mid_" << node_idx << " = _fr.mark();\n";
     }
 
     //------------------ conflicting multiple assignment: a target reading a name this statement assigns is snapshotted first
@@ -1677,6 +1959,7 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                     }
                 }
                 locals.push_back({ name, false });
+                locals.back().is_native_int = is_int_var;
                 locals.back().has_intf = !is_int_var;
                 locals.back().has_ii = !is_int_var;
             } else {
@@ -1824,8 +2107,8 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                                 uint32_t fv = ctx.block_statements[first_v + i];
                                 out << "_intf_l_" << name << " = (" << int_flag_expr(fv, 1) << ");\n";
                                 if (sit->has_ii)
-                                    out << "_ii_l_" << name << " = _intf_l_" << name << " ? (int64_t)("
-                                        << int_value_expr(fv, 1) << ") : 0;\n";
+                                    out << "_ii_l_" << name << " = "
+                                        << int_shadow_expr(fv, "_intf_l_" + std::string(name)) << ";\n";
                             }
                         }
                         break;
@@ -1862,6 +2145,7 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
             }
 
             bool _struct_done = false;
+            bool _elem_done = false;
             if (!t_name.empty() && i < v_count && t_node.as.table_access.key < ctx.nodes.size()
                 && ctx.nodes[t_node.as.table_access.key].type == NodeType::String) {
                 auto _wsit = state.struct_locals.find({ owner_of_node(state, t_idx), std::string(t_name) });
@@ -1896,13 +2180,25 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                     }
                 }
             }
+            if (!t_name.empty() && i < v_count && t_node.as.table_access.key < ctx.nodes.size()
+                && ctx.nodes[t_node.as.table_access.key].type == NodeType::String) {
+                uint32_t _efi = 0;
+                const StructArrayElem *_ee = struct_array_elem_field(
+                    ctx, state, owner_of_node(state, t_idx), t_name, t_node.as.table_access.key, _efi);
+                if (_ee) {
+                    bool _int_field = _efi < _ee->kinds.size() && _ee->kinds[_efi] == FieldKind::Int;
+                    out << "l_" << t_name << "->" << _ee->fields[_efi] << " = (" << val_str << ")"
+                        << (_int_field ? ".as_integer();\n" : ".as_number();\n");
+                    _elem_done = true;
+                }
+            }
 
             std::string _hpt = hoisted_table_ptr(t_node.as.table_access.table);
-            if (_struct_done) {
+            if (_struct_done || _elem_done) {
             } else if (!t_name.empty() && state.pure_numeric_arrays.count(t_name)) {
-                out << "l_" << t_name << "[static_cast<size_t>(";
+                out << "l_" << t_name << "[clx::pure_array_write_index(L, static_cast<double>(";
                 emit_native(t_node.as.table_access.key);
-                out << ") - 1] = " << num_str << ";\n";
+                out << "))] = " << num_str << ";\n";
             } else if (state.bce_safe_nodes.count(t_idx)) {
                 out << "{ ";
                 if (!_hpt.empty()) {
@@ -1947,17 +2243,26 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                         out << "; if (_b.type != clx::ValueType::Table) clx::throw_index_error(L, _b);";
                         out << " clx::LTable* _t = static_cast<clx::LTable*>(_b.as_pointer());";
                     }
-                    //------------------ the key is only known to be a number: see the non-integral and non-positive note above
-                    out << " double _kdw = static_cast<double>(";
-                    emit_native(k_idx);
-                    out << "); size_t _k = clx::array_key(_kdw); if (_k != 0 && !clx::table_has_newindex(L, _t) && _k - 1 < _t->array_size) [[likely]] { clx::LValue _svw = "
-                        << val_str << "; ";
+                    //------------------ an integer key takes the slot guard directly: uint64_t(k - 1) rejects zero, negatives and huge keys
+                    std::string _iv = int_key_expr(k_idx);
+                    std::string _fk = _iv.empty() ? numeric_key_expr(k_idx, "_kdw") : std::string("clx::LValue(_ki)");
+                    if (!_iv.empty()) {
+                        out << " int64_t _ki = " << _iv
+                            << "; size_t _k = static_cast<size_t>(_ki); if (static_cast<uint64_t>(_ki - 1) < _t->array_size && "
+                               "!clx::table_has_newindex(L, _t)) [[likely]] { clx::LValue _svw = "
+                            << val_str << "; ";
+                    } else {
+                        out << " double _kdw = static_cast<double>(";
+                        emit_native(k_idx);
+                        out << "); size_t _k = clx::array_key(_kdw); if (_k != 0 && !clx::table_has_newindex(L, _t) && _k - 1 < _t->array_size) [[likely]] { clx::LValue _svw = "
+                            << val_str << "; ";
+                    }
                     if (!val_is_number)
                         out << "clx::gc_barrier_table(L, _t, _svw); ";
                     out << "_t->array[_k - 1] = _svw.val; _t->array_types[_k - 1] = _svw.type; "
                            "clx::table_hint_on_array_write(_t, _k - 1, _svw.type); "
                            "} else clx::table_set(L, clx::LValue(clx::ValueType::Table, _t), "
-                        << numeric_key_expr(k_idx, "_kdw") << ", " << val_str << "); }\n";
+                        << _fk << ", " << val_str << "); }\n";
                 } else {
                     uint32_t kt2 = t_node.as.table_access.key;
                     if (kt2 < ctx.nodes.size() && ctx.nodes[kt2].type == NodeType::String) {
@@ -1980,9 +2285,10 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                             emit_node(t_node.as.table_access.table);
                             out << ", cstr_[" << _cstr_idx << "], " << val_str << ");\n";
                         } else {
-                            out << "clx::table_set(L, ";
+                            uint32_t _fsid = field_site_seq++;
+                            out << "{ static thread_local clx::LTableFieldSite _fs" << _fsid << "{}; clx::table_set(L, ";
                             emit_node(t_node.as.table_access.table);
-                            out << ", cstr_[" << _cstr_idx << "], " << val_str << ");\n";
+                            out << ", cstr_[" << _cstr_idx << "], " << val_str << ", &_fs" << _fsid << "); }\n";
                         }
                     } else {
                         out << "clx::table_set(L, ";
@@ -2018,7 +2324,7 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
         }
     }
 
-    if (v_count > 0) {
+    if (v_count > 0 && !_plain_local_single) {
         out << "_fr.compact(_rg_base_" << node_idx << ", _rg_mid_" << node_idx << ");\n";
     }
 }
@@ -2079,13 +2385,16 @@ void CodeEmitter::emitTableConstructor(const ASTNode &node, uint32_t node_idx) {
     } else {
         out << implicit_count;
     }
+    const bool table_needs_root = !_is_arena && node.as.table_cons.count != 0;
     if (_is_arena) {
         size_t hsize_pow2 = 8;
         while (hsize_pow2 < explicit_count)
             hsize_pow2 <<= 1;
         out << ", " << hsize_pow2 << ");\n";
     } else {
-        out << ", " << explicit_count << ");\n_fr.push(_t);\n";
+        out << ", " << explicit_count << ");\n";
+        if (table_needs_root)
+            out << "_fr.push(_t);\n";
     }
     if (can_direct)
         out << "clx::LTable* _ta = static_cast<clx::LTable*>(_t.as_pointer());\n";
@@ -2114,9 +2423,9 @@ void CodeEmitter::emitTableConstructor(const ASTNode &node, uint32_t node_idx) {
         } else if (k == 0xFFFFFFFF && can_direct) {
             out << "{ clx::LValue _tv = ";
             emit_node(v);
-            out << "; _fr.push(_tv); _ta->array[" << (implicit_seq - 1) << "] = _tv.val; _ta->array_types["
+            out << "; _ta->array[" << (implicit_seq - 1) << "] = _tv.val; _ta->array_types["
                 << (implicit_seq - 1) << "] = _tv.type; clx::table_hint_on_array_write(_ta, "
-                << (implicit_seq - 1) << ", _tv.type); _fr.pop(); }\n";
+                << (implicit_seq - 1) << ", _tv.type); }\n";
         } else {
             out << "{\n";
             out << "clx::LValue _tv = ";
@@ -2136,7 +2445,7 @@ void CodeEmitter::emitTableConstructor(const ASTNode &node, uint32_t node_idx) {
             out << "}\n";
         }
     }
-    if (!_is_arena)
+    if (table_needs_root)
         out << "_fr.pop();\n";
     out << "return _t;\n}())";
 }

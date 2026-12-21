@@ -72,34 +72,59 @@ void CodeEmitter::emitForStatement(const ASTNode &node, uint32_t node_idx) {
     bool is_n = !is_cap;
 
     bool step_is_default = (node.as.for_stmt.step_expr == 0xFFFFFFFF);
+    auto for_unwrap_parens = [&](uint32_t idx) {
+        int guard = 0;
+        while (idx < ctx.nodes.size() && ctx.nodes[idx].type == NodeType::ParenExpression && guard++ < 64)
+            idx = ctx.nodes[idx].as.paren_expr.expr;
+        return idx;
+    };
+
     bool step_known_positive = step_is_default;
     bool step_known_negative = false;
+    bool step_is_int_lit = false;
+    bool step_is_zero_lit = false;
+    bool step_is_nonzero_lit = false;
     if (!step_is_default) {
-        auto &step_node = ctx.nodes[node.as.for_stmt.step_expr];
-        if (step_node.type == NodeType::Number) {
-            double step_val = step_node.as.number.val;
+        uint32_t step_leaf = for_unwrap_parens(node.as.for_stmt.step_expr);
+        bool step_neg = false;
+        int guard = 0;
+        while (step_leaf < ctx.nodes.size() && ctx.nodes[step_leaf].type == NodeType::UnaryOp
+            && ctx.nodes[step_leaf].as.unary_op.op == static_cast<int>(UnaryOp::Minus) && guard++ < 64) {
+            step_neg = !step_neg;
+            step_leaf = for_unwrap_parens(ctx.nodes[step_leaf].as.unary_op.expr);
+        }
+        if (step_leaf < ctx.nodes.size() && ctx.nodes[step_leaf].type == NodeType::Integer) {
+            int64_t step_int = ctx.nodes[step_leaf].as.integer.val;
+            step_is_int_lit = true;
+            if (step_neg) {
+                step_known_negative = step_int > 0;
+                step_known_positive = step_int < 0;
+            } else {
+                step_known_positive = step_int > 0;
+                step_known_negative = step_int < 0;
+            }
+            step_is_zero_lit = (step_int == 0);
+            step_is_nonzero_lit = !step_is_zero_lit;
+        } else if (step_leaf < ctx.nodes.size() && ctx.nodes[step_leaf].type == NodeType::Number) {
+            double step_val = ctx.nodes[step_leaf].as.number.val;
+            if (step_neg)
+                step_val = -step_val;
             step_known_positive = (step_val > 0);
             step_known_negative = (step_val < 0);
-        } else if (step_node.type == NodeType::Integer) {
-            int64_t step_val = step_node.as.integer.val;
-            step_known_positive = (step_val > 0);
-            step_known_negative = (step_val < 0);
+            step_is_zero_lit = (step_val == 0.0);
+            step_is_nonzero_lit = (step_val != 0.0);
         }
     }
 
     //------------------ a negated integer literal (-6) is an integer start too: otherwise the counter became a double
-    uint32_t start_lit_idx = node.as.for_stmt.start_expr;
-    while (ctx.nodes[start_lit_idx].type == NodeType::ParenExpression)
-        start_lit_idx = ctx.nodes[start_lit_idx].as.paren_expr.expr;
-    if (ctx.nodes[start_lit_idx].type == NodeType::UnaryOp
+    uint32_t start_lit_idx = for_unwrap_parens(node.as.for_stmt.start_expr);
+    if (start_lit_idx < ctx.nodes.size() && ctx.nodes[start_lit_idx].type == NodeType::UnaryOp
         && ctx.nodes[start_lit_idx].as.unary_op.op == static_cast<int>(UnaryOp::Minus)) {
-        uint32_t inner = ctx.nodes[start_lit_idx].as.unary_op.expr;
-        while (ctx.nodes[inner].type == NodeType::ParenExpression)
-            inner = ctx.nodes[inner].as.paren_expr.expr;
-        if (ctx.nodes[inner].type == NodeType::Integer)
+        uint32_t inner = for_unwrap_parens(ctx.nodes[start_lit_idx].as.unary_op.expr);
+        if (inner < ctx.nodes.size() && ctx.nodes[inner].type == NodeType::Integer)
             start_lit_idx = inner;
     }
-    bool start_is_int_literal = ctx.nodes[start_lit_idx].type == NodeType::Integer;
+    bool start_is_int_literal = start_lit_idx < ctx.nodes.size() && ctx.nodes[start_lit_idx].type == NodeType::Integer;
     if (!start_is_int_literal && ctx.nodes[node.as.for_stmt.start_expr].type == NodeType::BinaryOp) {
         auto &bin = ctx.nodes[node.as.for_stmt.start_expr].as.bin_op;
         if (bin.op == static_cast<int>(BinaryOp::Add) || bin.op == static_cast<int>(BinaryOp::Sub)) {
@@ -109,36 +134,6 @@ void CodeEmitter::emitForStatement(const ASTNode &node, uint32_t node_idx) {
                     && yields_number(ctx, state, bin.left, nullptr, state.current_fast_func));
         }
     }
-    uint32_t step_lit_idx = node.as.for_stmt.step_expr;
-    if (!step_is_default) {
-        while (ctx.nodes[step_lit_idx].type == NodeType::ParenExpression)
-            step_lit_idx = ctx.nodes[step_lit_idx].as.paren_expr.expr;
-        if (ctx.nodes[step_lit_idx].type == NodeType::UnaryOp
-            && ctx.nodes[step_lit_idx].as.unary_op.op == static_cast<int>(UnaryOp::Minus)) {
-            uint32_t inner = ctx.nodes[step_lit_idx].as.unary_op.expr;
-            while (ctx.nodes[inner].type == NodeType::ParenExpression)
-                inner = ctx.nodes[inner].as.paren_expr.expr;
-            if (ctx.nodes[inner].type == NodeType::Integer)
-                step_lit_idx = inner;
-        }
-    }
-    //------------------ a negated integer literal step (-1) is still an integer step, so the counter stays an integer
-    bool step_is_int_lit = !step_is_default && ctx.nodes[step_lit_idx].type == NodeType::Integer;
-    if (step_is_int_lit && ctx.nodes[node.as.for_stmt.step_expr].type == NodeType::UnaryOp) {
-        //------------------ the sign of a negated literal decides how the float limit is rounded (ceil descending, floor ascending)
-        step_known_negative = ctx.nodes[step_lit_idx].as.integer.val > 0;
-        step_known_positive = !step_known_negative;
-    }
-    bool step_is_zero_lit = !step_is_default
-        && ((ctx.nodes[node.as.for_stmt.step_expr].type == NodeType::Integer
-                && ctx.nodes[node.as.for_stmt.step_expr].as.integer.val == 0)
-            || (ctx.nodes[node.as.for_stmt.step_expr].type == NodeType::Number
-                && ctx.nodes[node.as.for_stmt.step_expr].as.number.val == 0.0));
-    bool step_is_nonzero_lit = !step_is_default
-        && ((ctx.nodes[node.as.for_stmt.step_expr].type == NodeType::Integer
-                && ctx.nodes[node.as.for_stmt.step_expr].as.integer.val != 0)
-            || (ctx.nodes[node.as.for_stmt.step_expr].type == NodeType::Number
-                && ctx.nodes[node.as.for_stmt.step_expr].as.number.val != 0.0));
     bool counter_is_int = native_for && !is_cap && start_is_int_literal && (step_is_default || step_is_int_lit);
 
     out << "{\n";
@@ -162,9 +157,9 @@ void CodeEmitter::emitForStatement(const ASTNode &node, uint32_t node_idx) {
                 out << ");\n";
 
             } else {
-                out << "int64_t s_" << node_idx << " = ";
+                out << "int64_t s_" << node_idx << " = static_cast<int64_t>(";
                 emit_native(node.as.for_stmt.start_expr);
-                out << ";\n";
+                out << ");\n";
 
             }
             if (ctx.nodes[node.as.for_stmt.limit_expr].type == NodeType::Integer) {
@@ -367,6 +362,36 @@ void CodeEmitter::emitForStatement(const ASTNode &node, uint32_t node_idx) {
     std::vector<std::string_view> _added_ht;
     emit_loop_table_hoists(node.as.for_stmt.body_block, _added_ht);
 
+    //------------------ a body that is one fused compare-swap cannot grow its array outside the slow path, so the array header loads move above the loop and refresh only after a slow store
+    auto _saved_cs_arr = state.cmp_swap_arr;
+    auto _saved_cs_typ = state.cmp_swap_typ;
+    auto _saved_cs_sz = state.cmp_swap_sz;
+    auto _saved_cs_cap = state.cmp_swap_cap;
+    uint32_t _cs_if = 0xFFFFFFFF;
+    if (node.as.for_stmt.body_block != 0xFFFFFFFF) {
+        const auto &_bb = ctx.nodes[node.as.for_stmt.body_block];
+        if (_bb.type == NodeType::Block && _bb.as.block.count == 1) {
+            uint32_t _si = ctx.block_statements[_bb.as.block.first_statement];
+            if (_si < ctx.nodes.size() && ctx.nodes[_si].type == NodeType::IfStatement) {
+                CmpSwapMatch _csmh;
+                if (try_match_cmp_swap(_si, _csmh)) {
+                    std::string _hp = hoisted_table_ptr(_csmh.table_ident);
+                    if (!_hp.empty()) {
+                        _cs_if = _si;
+                        out << "clx::TValue* _csarrL" << node_idx << " = " << _hp << "->array;\n";
+                        out << "clx::ValueType* _cstypL" << node_idx << " = " << _hp << "->array_types;\n";
+                        out << "size_t _csszL" << node_idx << " = " << _hp << "->array_size;\n";
+                        out << "size_t _cscapL" << node_idx << " = " << _hp << "->array_cap;\n";
+                        state.cmp_swap_arr = "_csarrL" + std::to_string(node_idx);
+                        state.cmp_swap_typ = "_cstypL" + std::to_string(node_idx);
+                        state.cmp_swap_sz = "_csszL" + std::to_string(node_idx);
+                        state.cmp_swap_cap = "_cscapL" + std::to_string(node_idx);
+                    }
+                }
+            }
+        }
+    }
+
     auto emit_for_body = [&](bool body_is_int) {
         size_t _nn_sz = state.native_numbers.size();
         bool _had_ni = state.native_integers.count(std::string(var_name)) > 0;
@@ -433,7 +458,11 @@ void CodeEmitter::emitForStatement(const ASTNode &node, uint32_t node_idx) {
                 if (_body_has_goto)
                     out << "std::atomic_signal_fence(std::memory_order_seq_cst);\n";
             }
+            uint32_t _prev_suppress = state.suppress_stmt_site;
+            if (_cs_if != 0xFFFFFFFF)
+                state.suppress_stmt_site = _cs_if;
             emit_node(node.as.for_stmt.body_block);
+            state.suppress_stmt_site = _prev_suppress;
             state.skip_block_braces = prev_skip;
         }
         locals.resize(prev_locals);
@@ -446,31 +475,15 @@ void CodeEmitter::emitForStatement(const ASTNode &node, uint32_t node_idx) {
         //------------------ step-zero throw already emitted above; no loop to emit
     } else if (native_for) {
         if (counter_is_int) {
-            auto &start_node = ctx.nodes[node.as.for_stmt.start_expr];
-            bool start_needs_runtime = (start_node.type == NodeType::BinaryOp);
             if (step_known_positive) {
-                if (start_needs_runtime) {
-                    out << "for (int64_t i_val = s_" << node_idx << "; i_val <= l_" << node_idx << "; i_val += st_"
-                        << node_idx << ") {\n";
-                } else {
-                    int64_t start_int = start_node.as.integer.val;
-                    out << "for (int64_t i_val = " << start_int << "; i_val <= l_" << node_idx << "; i_val += st_"
-                        << node_idx << ") {\n";
-                }
-                emit_for_body(true);
-                out << "}\n";
+                out << "for (int64_t i_val = s_" << node_idx << "; i_val <= l_" << node_idx << "; i_val += st_"
+                    << node_idx << ") {\n";
             } else {
-                if (start_needs_runtime) {
-                    out << "for (int64_t i_val = s_" << node_idx << "; i_val >= l_" << node_idx << "; i_val += st_"
-                        << node_idx << ") {\n";
-                } else {
-                    int64_t start_int = start_node.as.integer.val;
-                    out << "for (int64_t i_val = " << start_int << "; i_val >= l_" << node_idx << "; i_val += st_"
-                        << node_idx << ") {\n";
-                }
-                emit_for_body(true);
-                out << "}\n";
+                out << "for (int64_t i_val = s_" << node_idx << "; i_val >= l_" << node_idx << "; i_val += st_"
+                    << node_idx << ") {\n";
             }
+            emit_for_body(true);
+            out << "}\n";
         } else if (step_known_positive) {
             out << "for (double i_val = s_" << node_idx << "; i_val <= l_" << node_idx << "; i_val += st_" << node_idx
                 << ") {\n";
@@ -526,6 +539,10 @@ void CodeEmitter::emitForStatement(const ASTNode &node, uint32_t node_idx) {
         out << "_fr.pop();\n";
     state.hoisted_lookups = std::move(_saved_hoisted);
     state.hoisted_cfuncs = std::move(_saved_hoisted_cf);
+    state.cmp_swap_arr = std::move(_saved_cs_arr);
+    state.cmp_swap_typ = std::move(_saved_cs_typ);
+    state.cmp_swap_sz = std::move(_saved_cs_sz);
+    state.cmp_swap_cap = std::move(_saved_cs_cap);
     restore_loop_table_hoists(_added_ht);
     out << "}\n";
 }
@@ -622,118 +639,264 @@ void CodeEmitter::emitGenericForStatement(const ASTNode &node, uint32_t node_idx
 
     out << "{\n    clx::FrameGuard _fg_gen_for_" << node_idx << "(_fr);\n";
 
-    out << "    clx::MultiValue _triplet_" << node_idx << ";\n";
-    if (loop.iter_count > 0 && ctx.nodes[ctx.block_statements[loop.first_iter]].type == NodeType::CallExpression) {
-        uint32_t iter_node = ctx.block_statements[loop.first_iter];
-        const auto &call_node = ctx.nodes[iter_node];
-        bool is_direct = false;
-        std::string_view fname;
-        uint32_t tgt = call_node.as.call_expr.target;
-        if (ctx.nodes[tgt].type == NodeType::Identifier && !ctx.nodes[tgt].as.ident.is_global) {
-            fname = std::string_view(ctx.nodes[tgt].as.ident.name, ctx.nodes[tgt].as.ident.length);
-            if (state.direct_callables.count(fname))
-                is_direct = true;
-        }
-
-        out << "    {\n        size_t _ssave_iter = _fr.mark();\n";
-        if (call_node.as.call_expr.arg_count > 0) {
-            out << "        clx::LValue args_" << iter_node << "[" << call_node.as.call_expr.arg_count << "];\n";
-            for (uint32_t a = 0; a < call_node.as.call_expr.arg_count; ++a) {
-                if (a > 0 && arg_may_allocate(ctx, state, ctx.block_statements[call_node.as.call_expr.first_arg + a]))
-                    out << "        _fr.push(args_" << iter_node << "[" << (a - 1) << "]);\n";
-                out << "        args_" << iter_node << "[" << a << "] = ";
-                emit_node(ctx.block_statements[call_node.as.call_expr.first_arg + a]);
-                out << ";\n";
+    bool static_fast_iter = false;
+    bool static_fast_pairs = false;
+    uint32_t static_fast_arg = 0;
+    uint32_t static_iter_node = 0;
+    if (loop.iter_count == 1 && ctx.nodes[ctx.block_statements[loop.first_iter]].type == NodeType::CallExpression) {
+        static_iter_node = ctx.block_statements[loop.first_iter];
+        const auto &scn = ctx.nodes[static_iter_node];
+        if (scn.as.call_expr.arg_count == 1 && scn.as.call_expr.target < ctx.nodes.size()) {
+            uint32_t stgt = scn.as.call_expr.target;
+            if (ctx.nodes[stgt].type == NodeType::Identifier && ctx.nodes[stgt].as.ident.is_global) {
+                std::string_view sfn(ctx.nodes[stgt].as.ident.name, ctx.nodes[stgt].as.ident.length);
+                if ((sfn == "pairs" || sfn == "ipairs") && state.reassigned_vars.count(std::string(sfn)) == 0) {
+                    static_fast_iter = true;
+                    static_fast_pairs = (sfn == "pairs");
+                    static_fast_arg = ctx.block_statements[scn.as.call_expr.first_arg];
+                }
             }
         }
-
-        if (is_direct) {
-            if (call_node.as.call_expr.arg_count > 0) {
-                out << "        _triplet_" << node_idx << " = clx::call_cfunc_direct(L, " << impl_call(fname)
-                    << ", args_" << iter_node << ", " << call_node.as.call_expr.arg_count << ");\n";
-            } else {
-                out << "        _triplet_" << node_idx << " = " << impl_call(fname) << "(L, nullptr, 0);\n";
-            }
-        } else {
-            std::string _cs_iter = emit_call_site(call_node.line, false, false);
-            if (call_node.as.call_expr.arg_count > 0) {
-                out << "        _triplet_" << node_idx << " = clx::call_function_rooted(L, ";
-            } else {
-                out << "        _triplet_" << node_idx << " = clx::call_function(L, ";
-            }
-            emit_node(tgt);
-            out << ", " << (call_node.as.call_expr.arg_count > 0 ? "args_" + std::to_string(iter_node) : "nullptr")
-                << ", " << call_node.as.call_expr.arg_count << ", " << _cs_iter << ");\n";
-        }
-        out << "        _fr.restore(_ssave_iter);\n    }\n";
-    } else if (loop.iter_count > 0) {
-        //------------------ the explist adjusts to three values: every item contributes one, a trailing call supplies the rest
-        out << "    {\n        size_t _ssave_it = _fr.mark();\n";
-        for (uint32_t k = 0; k < loop.iter_count; ++k) {
-            out << "        clx::LValue _itv_" << node_idx << "_" << k << " = ";
-            emit_node(ctx.block_statements[loop.first_iter + k]);
-            out << ";\n        _fr.push(_itv_" << node_idx << "_" << k << ");\n";
-        }
-        out << "        _triplet_" << node_idx << " = clx::MultiValue({";
-        for (uint32_t k = 0; k < loop.iter_count; ++k)
-            out << " _itv_" << node_idx << "_" << k << ",";
-        out << " }, L);\n        _fr.restore(_ssave_it);\n    }\n";
-    } else {
-        out << "    _triplet_" << node_idx << " = clx::MultiValue();\n";
     }
 
-    out << "    clx::LValue _f_" << node_idx << " = (_triplet_" << node_idx << ".count > 0) ? _triplet_" << node_idx
-        << "[0] : clx::LValue();\n";
-    out << "    clx::LValue _s_" << node_idx << " = (_triplet_" << node_idx << ".count > 1) ? _triplet_" << node_idx
-        << "[1] : clx::LValue();\n";
-    out << "    clx::LValue _var_" << node_idx << " = (_triplet_" << node_idx << ".count > 2) ? _triplet_" << node_idx
-        << "[2] : clx::LValue();\n";
+    out << "    clx::MultiValue _triplet_" << node_idx << ";\n";
+    out << "    clx::LValue _f_" << node_idx << ", _s_" << node_idx << ", _var_" << node_idx << ";\n";
+    out << "    bool _fast_next_" << node_idx << " = false;\n";
+    out << "    bool _fast_ipairs_" << node_idx << " = false;\n";
+    if (static_fast_iter) {
+        const auto &call_node = ctx.nodes[static_iter_node];
+        uint32_t tgt = call_node.as.call_expr.target;
+        out << "    clx::LValue _itarg_" << node_idx << " = ";
+        emit_node(static_fast_arg);
+        out << ";\n";
+        out << "    if (_itarg_" << node_idx << ".type == clx::ValueType::Table && !clx::tbl_metatable(static_cast<clx::LTable*>(_itarg_" << node_idx << ".as_pointer()))) {\n";
+        out << "        _s_" << node_idx << " = _itarg_" << node_idx << ";\n";
+        if (static_fast_pairs) {
+            out << "        _fast_next_" << node_idx << " = true;\n";
+        } else {
+            out << "        _fast_ipairs_" << node_idx << " = true;\n";
+            out << "        _var_" << node_idx << " = clx::number(0.0);\n";
+        }
+        out << "    } else {\n";
+        out << "        {\n            size_t _ssave_iter = _fr.mark();\n";
+        out << "            clx::LValue args_" << static_iter_node << "[1];\n";
+        out << "            args_" << static_iter_node << "[0] = _itarg_" << node_idx << ";\n";
+        if (arg_may_allocate(ctx, state, tgt))
+            out << "            _fr.push(args_" << static_iter_node << "[0]);\n";
+        std::string _cs_iter_fb = emit_call_site(call_node.line, false, false);
+        out << "            _triplet_" << node_idx << " = clx::call_lua(L, ";
+        emit_node(tgt);
+        out << ", args_" << static_iter_node << ", 1, " << _cs_iter_fb << ");\n";
+        out << "            _fr.restore(_ssave_iter);\n        }\n";
+        out << "        _f_" << node_idx << " = (_triplet_" << node_idx << ".count > 0) ? _triplet_" << node_idx << "[0] : clx::LValue();\n";
+        out << "        _s_" << node_idx << " = (_triplet_" << node_idx << ".count > 1) ? _triplet_" << node_idx << "[1] : clx::LValue();\n";
+        out << "        _var_" << node_idx << " = (_triplet_" << node_idx << ".count > 2) ? _triplet_" << node_idx << "[2] : clx::LValue();\n";
+        out << "        if (_f_" << node_idx << ".type == clx::ValueType::Function && _s_" << node_idx << ".type == clx::ValueType::Table) {\n";
+        out << "            clx::LCFunction* _lcf_fast_" << node_idx << " = static_cast<clx::LCFunction*>(_f_" << node_idx << ".as_pointer());\n";
+        out << "            if (_lcf_fast_" << node_idx << "->direct == clx::native_lua_next_impl)\n";
+        out << "                _fast_next_" << node_idx << " = true;\n";
+        out << "            else if (_lcf_fast_" << node_idx << "->direct == clx::native_ipairs_iter_impl)\n";
+        out << "                _fast_ipairs_" << node_idx << " = true;\n";
+        out << "        }\n";
+        out << "    }\n";
+    } else {
+        if (loop.iter_count > 0 && ctx.nodes[ctx.block_statements[loop.first_iter]].type == NodeType::CallExpression) {
+            uint32_t iter_node = ctx.block_statements[loop.first_iter];
+            const auto &call_node = ctx.nodes[iter_node];
+            bool is_direct = false;
+            std::string_view fname;
+            uint32_t tgt = call_node.as.call_expr.target;
+            if (ctx.nodes[tgt].type == NodeType::Identifier && !ctx.nodes[tgt].as.ident.is_global) {
+                fname = std::string_view(ctx.nodes[tgt].as.ident.name, ctx.nodes[tgt].as.ident.length);
+                if (state.direct_callables.count(fname))
+                    is_direct = true;
+            }
 
-    //------------------ Root the iterator triplet for the whole loop: _f/_s/_var live in plain locals
+            out << "    {\n        size_t _ssave_iter = _fr.mark();\n";
+            if (call_node.as.call_expr.arg_count > 0) {
+                out << "        clx::LValue args_" << iter_node << "[" << call_node.as.call_expr.arg_count << "];\n";
+                for (uint32_t a = 0; a < call_node.as.call_expr.arg_count; ++a) {
+                    bool later_may_allocate = false;
+                    for (uint32_t b = a + 1; b < call_node.as.call_expr.arg_count; ++b) {
+                        if (arg_may_allocate(ctx, state, ctx.block_statements[call_node.as.call_expr.first_arg + b]))
+                            later_may_allocate = true;
+                    }
+                    out << "        args_" << iter_node << "[" << a << "] = ";
+                    emit_node(ctx.block_statements[call_node.as.call_expr.first_arg + a]);
+                    out << ";\n";
+                    if (later_may_allocate)
+                        out << "        _fr.push(args_" << iter_node << "[" << a << "]);\n";
+                }
+            }
 
-    out << "    _fr.push(_f_" << node_idx << ");\n";
+            if (is_direct) {
+                if (call_node.as.call_expr.arg_count > 0) {
+                    out << "        _triplet_" << node_idx << " = clx::call_cfunc_direct(L, " << impl_call(fname)
+                        << ", args_" << iter_node << ", " << call_node.as.call_expr.arg_count << ");\n";
+                } else {
+                    out << "        _triplet_" << node_idx << " = " << impl_call(fname) << "(L, nullptr, 0);\n";
+                }
+            } else {
+                std::string _cs_iter = emit_call_site(call_node.line, false, false);
+                if (call_node.as.call_expr.arg_count > 0 && arg_may_allocate(ctx, state, tgt)) {
+                    for (uint32_t a = 0; a < call_node.as.call_expr.arg_count; ++a)
+                        out << "        _fr.push(args_" << iter_node << "[" << a << "]);\n";
+                }
+                if (call_node.as.call_expr.arg_count > 0) {
+                    out << "        _triplet_" << node_idx << " = clx::call_lua(L, ";
+                } else {
+                    out << "        _triplet_" << node_idx << " = clx::call_function(L, ";
+                }
+                emit_node(tgt);
+                out << ", " << (call_node.as.call_expr.arg_count > 0 ? "args_" + std::to_string(iter_node) : "nullptr")
+                    << ", " << call_node.as.call_expr.arg_count << ", " << _cs_iter << ");\n";
+            }
+            out << "        _fr.restore(_ssave_iter);\n    }\n";
+        } else if (loop.iter_count > 0) {
+            out << "    {\n        size_t _ssave_it = _fr.mark();\n";
+            for (uint32_t k = 0; k < loop.iter_count; ++k) {
+                out << "        clx::LValue _itv_" << node_idx << "_" << k << " = ";
+                emit_node(ctx.block_statements[loop.first_iter + k]);
+                out << ";\n        _fr.push(_itv_" << node_idx << "_" << k << ");\n";
+            }
+            out << "        _triplet_" << node_idx << " = clx::MultiValue({";
+            for (uint32_t k = 0; k < loop.iter_count; ++k)
+                out << " _itv_" << node_idx << "_" << k << ",";
+            out << " }, L);\n        _fr.restore(_ssave_it);\n    }\n";
+        } else {
+            out << "    _triplet_" << node_idx << " = clx::MultiValue();\n";
+        }
+
+        out << "    _f_" << node_idx << " = (_triplet_" << node_idx << ".count > 0) ? _triplet_" << node_idx
+            << "[0] : clx::LValue();\n";
+        out << "    _s_" << node_idx << " = (_triplet_" << node_idx << ".count > 1) ? _triplet_" << node_idx
+            << "[1] : clx::LValue();\n";
+        out << "    _var_" << node_idx << " = (_triplet_" << node_idx << ".count > 2) ? _triplet_" << node_idx
+            << "[2] : clx::LValue();\n";
+        out << "    if (_f_" << node_idx << ".type == clx::ValueType::Function && _s_" << node_idx
+            << ".type == clx::ValueType::Table) {\n";
+        out << "        clx::LCFunction* _lcf_fast_" << node_idx << " = static_cast<clx::LCFunction*>(_f_" << node_idx
+            << ".as_pointer());\n";
+        out << "        if (_lcf_fast_" << node_idx << "->direct == clx::native_lua_next_impl)\n";
+        out << "            _fast_next_" << node_idx << " = true;\n";
+        out << "        else if (_lcf_fast_" << node_idx << "->direct == clx::native_ipairs_iter_impl)\n";
+        out << "            _fast_ipairs_" << node_idx << " = true;\n";
+        out << "    }\n";
+    }
+
+
+    out << "    if (!_fast_next_" << node_idx << " && !_fast_ipairs_" << node_idx << ")\n";
+    out << "        _fr.push(_f_" << node_idx << ");\n";
     out << "    _fr.push(_s_" << node_idx << ");\n";
     out << "    _fr.push(_var_" << node_idx << ");\n";
 
     //------------------ the fourth value of the iterator explist is a to-be-closed variable, closed when the loop ends
     out << "    clx::LValue _tbc_" << node_idx << " = (_triplet_" << node_idx << ".count > 3) ? _triplet_" << node_idx
         << "[3] : clx::LValue();\n";
-    out << "    _fr.push(_tbc_" << node_idx << ");\n";
+    out << "    if (_tbc_" << node_idx << ".type != clx::ValueType::Nil)\n";
+    out << "        _fr.push(_tbc_" << node_idx << ");\n";
     out << "    clx::CloseGuard _cg_" << node_idx << "(L, _tbc_" << node_idx << ", \"(for state)\");\n";
 
     std::vector<std::string_view> _added_ht;
     emit_loop_table_hoists(loop.body_block, _added_ht);
 
+    bool any_cap_var = false;
+    for (uint32_t i = 0; i < loop.var_count; ++i) {
+        uint32_t v_idx = ctx.block_statements[loop.first_var + i];
+        if (ctx.nodes[v_idx].as.ident.is_captured)
+            any_cap_var = true;
+    }
+    const bool fast_pair_loop = (loop.var_count == 2 && !any_cap_var);
+    std::string fast_v0, fast_v1;
+    size_t prev_locals = locals.size();
+    if (fast_pair_loop) {
+        uint32_t i0 = ctx.block_statements[loop.first_var];
+        uint32_t i1 = ctx.block_statements[loop.first_var + 1];
+        std::string_view n0(ctx.nodes[i0].as.ident.name, ctx.nodes[i0].as.ident.length);
+        std::string_view n1(ctx.nodes[i1].as.ident.name, ctx.nodes[i1].as.ident.length);
+        fast_v0 = std::string(n0);
+        fast_v1 = std::string(n1);
+        state.native_numbers.erase(std::remove(state.native_numbers.begin(), state.native_numbers.end(), n0),
+            state.native_numbers.end());
+        state.native_integers.erase(std::string(n0));
+        state.native_numbers.erase(std::remove(state.native_numbers.begin(), state.native_numbers.end(), n1),
+            state.native_numbers.end());
+        state.native_integers.erase(std::string(n1));
+        out << "    clx::LValue l_" << fast_v0 << ", l_" << fast_v1 << ";\n";
+        out << "    _fr.push(l_" << fast_v0 << ");\n";
+        out << "    _fr.push(l_" << fast_v1 << ");\n";
+        locals.push_back({ n0, false });
+        locals.push_back({ n1, false });
+    }
+
     out << "    while (true) {\n";
     out << "        clx::FrameGuard _fg_gf_iter_" << node_idx << "(_fr);\n";
-    out << "        clx::LValue _args_" << node_idx << "[] = { _s_" << node_idx << ", _var_" << node_idx << " };\n";
-    out << "        _fr.push(_args_" << node_idx << "[0]);\n";
-    out << "        _fr.push(_args_" << node_idx << "[1]);\n";
-    out << "        clx::MultiValue _res_" << node_idx << ";\n";
-    out << "        if (_f_" << node_idx << ".type == clx::ValueType::Function) {\n";
-    out << "            clx::LCFunction* _lcf_" << node_idx << " = static_cast<clx::LCFunction*>(_f_" << node_idx
-        << ".as_pointer());\n";
-    out << "            _res_" << node_idx << " = _lcf_" << node_idx << "->direct ? _lcf_" << node_idx
-        << "->direct(L, _args_" << node_idx << ", 2) : _lcf_" << node_idx << "->func(L, _args_" << node_idx
-        << ", 2);\n";
-    out << "        } else {\n";
-    std::string _cs_gf = emit_call_site(node.line, false, false);
-    out << "            _res_" << node_idx << " = clx::call_function(L, _f_" << node_idx << ", _args_" << node_idx
-        << ", 2, " << _cs_gf << ");\n";
-    out << "        }\n";
-    out << "        _fr.pop_n(2);\n";
-    out << "        for (size_t m = 0; m < _res_" << node_idx << ".count; ++m)\n";
-    out << "            _fr.push(_res_" << node_idx << "[m]);\n";
-
-    out << "        _var_" << node_idx << " = (_res_" << node_idx << ".count > 0) ? _res_" << node_idx
-        << "[0] : clx::LValue();\n";
-    out << "        if (_var_" << node_idx << ".type == clx::ValueType::Nil) break;\n";
-
-    size_t prev_locals = locals.size();
-    emit_iter_var_decls([&](uint32_t i) -> std::string {
-        return "(_res_" + std::to_string(node_idx) + ".count > " + std::to_string(i) + ") ? _res_"
-            + std::to_string(node_idx) + "[" + std::to_string(i) + "] : clx::LValue()";
-    });
+    if (fast_pair_loop) {
+        out << "        bool _got_" << node_idx << " = false;\n";
+        out << "        if (_fast_next_" << node_idx << ") {\n";
+        out << "            _got_" << node_idx << " = clx::next_pair_into(L, _s_" << node_idx << ", _var_" << node_idx
+            << ", l_" << fast_v0 << ", l_" << fast_v1 << ");\n";
+        out << "        } else if (_fast_ipairs_" << node_idx << ") {\n";
+        out << "            _got_" << node_idx << " = clx::ipairs_pair_into(L, _s_" << node_idx << ", _var_" << node_idx
+            << ", l_" << fast_v0 << ", l_" << fast_v1 << ");\n";
+        out << "        } else {\n";
+        out << "            clx::MultiValue _res_" << node_idx << ";\n";
+        out << "            clx::LValue _args_" << node_idx << "[] = { _s_" << node_idx << ", _var_" << node_idx << " };\n";
+        out << "            if (_f_" << node_idx << ".type == clx::ValueType::Function) {\n";
+        out << "                clx::LCFunction* _lcf_" << node_idx << " = static_cast<clx::LCFunction*>(_f_" << node_idx
+            << ".as_pointer());\n";
+        out << "                _res_" << node_idx << " = _lcf_" << node_idx << "->direct ? _lcf_" << node_idx
+            << "->direct(L, _args_" << node_idx << ", 2) : (_lcf_" << node_idx << "->invoke ? _lcf_" << node_idx
+            << "->invoke(_lcf_" << node_idx << "->box, L, _args_" << node_idx << ", 2) : _lcf_" << node_idx
+            << "->func(L, _args_" << node_idx << ", 2));\n";
+        out << "            } else {\n";
+        std::string _cs_gf = emit_call_site(node.line, false, false);
+        out << "                _res_" << node_idx << " = clx::call_function(L, _f_" << node_idx << ", _args_" << node_idx
+            << ", 2, " << _cs_gf << ");\n";
+        out << "            }\n";
+        out << "            _var_" << node_idx << " = (_res_" << node_idx << ".count > 0) ? _res_" << node_idx
+            << "[0] : clx::LValue();\n";
+        out << "            if (_var_" << node_idx << ".type == clx::ValueType::Nil) break;\n";
+        out << "            l_" << fast_v0 << " = _res_" << node_idx << "[0];\n";
+        out << "            l_" << fast_v1 << " = (_res_" << node_idx << ".count > 1) ? _res_" << node_idx
+            << "[1] : clx::LValue();\n";
+        out << "            _got_" << node_idx << " = true;\n";
+        out << "        }\n";
+        out << "        if (!_got_" << node_idx << ") break;\n";
+    } else {
+        out << "        clx::MultiValue _res_" << node_idx << ";\n";
+        out << "        if (_fast_next_" << node_idx << ") {\n";
+        out << "            clx::next_into(L, _s_" << node_idx << ", _var_" << node_idx << ", _res_" << node_idx << ");\n";
+        out << "        } else if (_fast_ipairs_" << node_idx << ") {\n";
+        out << "            clx::ipairs_step_into(L, _s_" << node_idx << ", _var_" << node_idx << ", _res_" << node_idx
+            << ");\n";
+        out << "        } else {\n";
+        out << "            clx::LValue _args_" << node_idx << "[] = { _s_" << node_idx << ", _var_" << node_idx << " };\n";
+        out << "            if (_f_" << node_idx << ".type == clx::ValueType::Function) {\n";
+        out << "                clx::LCFunction* _lcf_" << node_idx << " = static_cast<clx::LCFunction*>(_f_" << node_idx
+            << ".as_pointer());\n";
+        out << "                _res_" << node_idx << " = _lcf_" << node_idx << "->direct ? _lcf_" << node_idx
+            << "->direct(L, _args_" << node_idx << ", 2) : (_lcf_" << node_idx << "->invoke ? _lcf_" << node_idx
+            << "->invoke(_lcf_" << node_idx << "->box, L, _args_" << node_idx << ", 2) : _lcf_" << node_idx
+            << "->func(L, _args_" << node_idx << ", 2));\n";
+        out << "            } else {\n";
+        std::string _cs_gf = emit_call_site(node.line, false, false);
+        out << "                _res_" << node_idx << " = clx::call_function(L, _f_" << node_idx << ", _args_" << node_idx
+            << ", 2, " << _cs_gf << ");\n";
+        out << "            }\n";
+        out << "        }\n";
+        if (any_cap_var) {
+            out << "        for (size_t m = 0; m < _res_" << node_idx << ".count; ++m)\n";
+            out << "            _fr.push(_res_" << node_idx << "[m]);\n";
+        }
+        out << "        _var_" << node_idx << " = (_res_" << node_idx << ".count > 0) ? _res_" << node_idx
+            << "[0] : clx::LValue();\n";
+        out << "        if (_var_" << node_idx << ".type == clx::ValueType::Nil) break;\n";
+        emit_iter_var_decls([&](uint32_t i) -> std::string {
+            return "(_res_" + std::to_string(node_idx) + ".count > " + std::to_string(i) + ") ? _res_"
+                + std::to_string(node_idx) + "[" + std::to_string(i) + "] : clx::LValue()";
+        });
+    }
 
     if (loop.body_block != 0xFFFFFFFF)
         emit_node(loop.body_block);

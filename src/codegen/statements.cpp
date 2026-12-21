@@ -300,6 +300,8 @@ bool CodeEmitter::try_match_cmp_swap(uint32_t if_idx, CmpSwapMatch &m) {
     if (if_idx >= ctx.nodes.size() || ctx.nodes[if_idx].type != NodeType::IfStatement)
         return false;
     const ASTNode &in = ctx.nodes[if_idx];
+    if (in.as.if_stmt.else_block != 0xFFFFFFFF)
+        return false;
     uint32_t cond = in.as.if_stmt.condition;
     while (cond != 0xFFFFFFFF && cond < ctx.nodes.size() && ctx.nodes[cond].type == NodeType::ParenExpression)
         cond = ctx.nodes[cond].as.paren_expr.expr;
@@ -379,10 +381,16 @@ void CodeEmitter::emit_cmp_swap(const CmpSwapMatch &m, uint32_t tag) {
     out << ");\nint64_t _cko2" << s << " = static_cast<int64_t>(";
     emit_native(m.key_or);
     out << ");\n";
-    out << "auto _csarr" << s << " = _cs" << s << "->array;\n";
-    out << "auto _cstyp" << s << " = _cs" << s << "->array_types;\n";
-    out << "auto _cssz" << s << " = _cs" << s << "->array_size;\n";
-    out << "auto _cscap" << s << " = _cs" << s << "->array_cap;\n";
+    //------------------ a loop-body swap cannot grow the array outside its slow path, so the headers are hoisted once
+    bool _hoist_hdr = !state.cmp_swap_arr.empty();
+    out << "auto" << (_hoist_hdr ? "& " : " ") << "_csarr" << s << " = "
+        << (_hoist_hdr ? state.cmp_swap_arr : "_cs" + s + "->array") << ";\n";
+    out << "auto" << (_hoist_hdr ? "& " : " ") << "_cstyp" << s << " = "
+        << (_hoist_hdr ? state.cmp_swap_typ : "_cs" + s + "->array_types") << ";\n";
+    out << "auto" << (_hoist_hdr ? "& " : " ") << "_cssz" << s << " = "
+        << (_hoist_hdr ? state.cmp_swap_sz : "_cs" + s + "->array_size") << ";\n";
+    out << "auto" << (_hoist_hdr ? "& " : " ") << "_cscap" << s << " = "
+        << (_hoist_hdr ? state.cmp_swap_cap : "_cs" + s + "->array_cap") << ";\n";
     out << "bool _csgen" << s << " = true;\n";
     out << "if (_cko1" << s << " >= 1 && _cko2" << s << " >= 1 && static_cast<size_t>(_cko1" << s << ") <= _cssz" << s
         << " && static_cast<size_t>(_cko2" << s << ") <= _cssz" << s << " && static_cast<size_t>(_cko1" << s
@@ -416,6 +424,7 @@ void CodeEmitter::emit_cmp_swap(const CmpSwapMatch &m, uint32_t tag) {
     out << "}\n_csgen" << s << " = false;\n";
     out << "}\n}\n";
     out << "if (_csgen" << s << ") {\n";
+    out << "L->current_site = " << emit_call_site(m.cond_line, false, false) << ";\n";
     out << "clx::LValue _cg1" << s << " = ";
     emit_node(m.ord_l);
     out << ";\nclx::LValue _cg2" << s << " = ";
@@ -425,7 +434,247 @@ void CodeEmitter::emit_cmp_swap(const CmpSwapMatch &m, uint32_t tag) {
         << "), clx::LValue(static_cast<int64_t>(_cko1" << s << ")), _cg2" << s << ");\n";
     out << "clx::table_set(L, clx::LValue(clx::ValueType::Table, _cs" << s
         << "), clx::LValue(static_cast<int64_t>(_cko2" << s << ")), _cg1" << s << ");\n";
+    if (_hoist_hdr) {
+        out << state.cmp_swap_arr << " = _cs" << s << "->array;\n";
+        out << state.cmp_swap_typ << " = _cs" << s << "->array_types;\n";
+        out << state.cmp_swap_sz << " = _cs" << s << "->array_size;\n";
+        out << state.cmp_swap_cap << " = _cs" << s << "->array_cap;\n";
+    }
     out << "}\n}\n}\n";
+}
+
+//------------------ body_uses_env: true when a native body can name a global, _ENV, or a closure (conservative on unknown nodes)
+static bool body_uses_env(const ASTContext &ctx, uint32_t idx, int depth = 0) {
+    if (depth > 48 || idx == 0xFFFFFFFF || idx >= ctx.nodes.size())
+        return false;
+    const auto &n = ctx.nodes[idx];
+    switch (n.type) {
+    case NodeType::Identifier: {
+        std::string_view nm(n.as.ident.name, n.as.ident.length);
+        return n.as.ident.is_global || nm == "_ENV";
+    }
+    case NodeType::Block:
+        for (uint32_t i = 0; i < n.as.block.count; ++i)
+            if (body_uses_env(ctx, ctx.block_statements[n.as.block.first_statement + i], depth + 1))
+                return true;
+        return false;
+    case NodeType::LocalDecl:
+        for (uint32_t i = 0; i < n.as.local_decl.value_count; ++i)
+            if (body_uses_env(ctx, ctx.block_statements[n.as.local_decl.first_value + i], depth + 1))
+                return true;
+        return false;
+    case NodeType::GlobalDeclStatement:
+        for (uint32_t i = 0; i < n.as.global_decl.value_count; ++i)
+            if (body_uses_env(ctx, ctx.block_statements[n.as.global_decl.first_value + i], depth + 1))
+                return true;
+        return false;
+    case NodeType::Assignment:
+        for (uint32_t i = 0; i < n.as.assign.target_count; ++i)
+            if (body_uses_env(ctx, ctx.block_statements[n.as.assign.first_target + i], depth + 1))
+                return true;
+        for (uint32_t i = 0; i < n.as.assign.value_count; ++i)
+            if (body_uses_env(ctx, ctx.block_statements[n.as.assign.first_value + i], depth + 1))
+                return true;
+        return false;
+    case NodeType::ReturnStatement:
+        for (uint32_t i = 0; i < n.as.return_stmt.value_count; ++i)
+            if (body_uses_env(ctx, ctx.block_statements[n.as.return_stmt.first_value + i], depth + 1))
+                return true;
+        return false;
+    case NodeType::CallExpression:
+        if (body_uses_env(ctx, n.as.call_expr.target, depth + 1))
+            return true;
+        for (uint32_t i = 0; i < n.as.call_expr.arg_count; ++i)
+            if (body_uses_env(ctx, ctx.block_statements[n.as.call_expr.first_arg + i], depth + 1))
+                return true;
+        return false;
+    case NodeType::IntrinsicCall:
+        for (uint32_t i = 0; i < n.as.intrinsic_call.arg_count; ++i)
+            if (body_uses_env(ctx, ctx.block_statements[n.as.intrinsic_call.first_arg + i], depth + 1))
+                return true;
+        return false;
+    case NodeType::BinaryOp:
+        return body_uses_env(ctx, n.as.bin_op.left, depth + 1) || body_uses_env(ctx, n.as.bin_op.right, depth + 1);
+    case NodeType::UnaryOp:
+        return body_uses_env(ctx, n.as.unary_op.expr, depth + 1);
+    case NodeType::ParenExpression:
+        return body_uses_env(ctx, n.as.paren_expr.expr, depth + 1);
+    case NodeType::TableAccess:
+        return body_uses_env(ctx, n.as.table_access.table, depth + 1)
+            || body_uses_env(ctx, n.as.table_access.key, depth + 1);
+    case NodeType::TableConstructor:
+        for (uint32_t i = 0; i < n.as.table_cons.count; ++i)
+            if (body_uses_env(ctx, ctx.block_statements[n.as.table_cons.first_item + i * 2], depth + 1)
+                || body_uses_env(ctx, ctx.block_statements[n.as.table_cons.first_item + i * 2 + 1], depth + 1))
+                return true;
+        return false;
+    case NodeType::IfStatement:
+        return body_uses_env(ctx, n.as.if_stmt.condition, depth + 1)
+            || body_uses_env(ctx, n.as.if_stmt.then_block, depth + 1)
+            || (n.as.if_stmt.else_block != 0xFFFFFFFF && body_uses_env(ctx, n.as.if_stmt.else_block, depth + 1));
+    case NodeType::WhileStatement:
+        return body_uses_env(ctx, n.as.while_stmt.condition, depth + 1)
+            || body_uses_env(ctx, n.as.while_stmt.body_block, depth + 1);
+    case NodeType::RepeatStatement:
+        return body_uses_env(ctx, n.as.repeat_stmt.condition, depth + 1)
+            || body_uses_env(ctx, n.as.repeat_stmt.body_block, depth + 1);
+    case NodeType::ForStatement:
+        return body_uses_env(ctx, n.as.for_stmt.start_expr, depth + 1)
+            || body_uses_env(ctx, n.as.for_stmt.limit_expr, depth + 1)
+            || (n.as.for_stmt.step_expr != 0xFFFFFFFF && body_uses_env(ctx, n.as.for_stmt.step_expr, depth + 1))
+            || body_uses_env(ctx, n.as.for_stmt.body_block, depth + 1);
+    case NodeType::GenericForStatement:
+        for (uint32_t i = 0; i < n.as.generic_for.iter_count; ++i)
+            if (body_uses_env(ctx, ctx.block_statements[n.as.generic_for.first_iter + i], depth + 1))
+                return true;
+        return body_uses_env(ctx, n.as.generic_for.body_block, depth + 1);
+    case NodeType::DoStatement:
+        return body_uses_env(ctx, n.as.do_stmt.body_block, depth + 1);
+    case NodeType::FunctionDef:
+        return true;
+    case NodeType::NilLiteral:
+    case NodeType::TrueLiteral:
+    case NodeType::FalseLiteral:
+    case NodeType::Number:
+    case NodeType::Integer:
+    case NodeType::String:
+    case NodeType::Vararg:
+    case NodeType::BreakStatement:
+    case NodeType::GotoStatement:
+    case NodeType::LabelStatement:
+        return false;
+    default:
+        return true;
+    }
+}
+
+//------------------ guard_key_of: positive constant slot of a read that a statement guard can serve, else 0
+static uint32_t guard_key_of(const ASTContext &ctx, uint32_t key_idx) {
+    if (key_idx == 0xFFFFFFFF || key_idx >= ctx.nodes.size())
+        return 0;
+    const auto &n = ctx.nodes[key_idx];
+    if (n.type == NodeType::Integer) {
+        int64_t v = n.as.integer.val;
+        if (v >= 1 && v <= 16)
+            return static_cast<uint32_t>(v);
+    } else if (n.type == NodeType::Number) {
+        double v = n.as.number.val;
+        if (v >= 1 && v <= 16 && v == static_cast<double>(static_cast<int64_t>(v)))
+            return static_cast<uint32_t>(v);
+    }
+    return 0;
+}
+
+//------------------ collect_read_guard_sites: collects constant-index reads of one local table under a node
+void CodeEmitter::collect_read_guard_sites(uint32_t idx, int depth,
+    std::map<std::string, std::vector<std::pair<uint32_t, uint32_t>>> &reads) {
+    if (depth > 40 || idx == 0xFFFFFFFF || idx >= ctx.nodes.size())
+        return;
+    const auto &n = ctx.nodes[idx];
+    switch (n.type) {
+    case NodeType::TableAccess: {
+        uint32_t tb = n.as.table_access.table;
+        uint32_t gk = guard_key_of(ctx, n.as.table_access.key);
+        if (gk != 0 && tb < ctx.nodes.size() && ctx.nodes[tb].type == NodeType::Identifier) {
+            const auto &id = ctx.nodes[tb].as.ident;
+            std::string name(id.name, id.length);
+            bool boxed = false;
+            std::string_view cpp;
+            if (!id.is_global && !id.is_captured && is_local(name, boxed, cpp) && !boxed
+                && std::find(state.native_numbers.begin(), state.native_numbers.end(), name)
+                    == state.native_numbers.end()
+                && !state.hoisted_tables.count(name) && !state.pure_numeric_arrays.count(name)
+                && !state.int_numeric_arrays.count(name))
+                reads[name].push_back({ idx, gk });
+        }
+        collect_read_guard_sites(tb, depth + 1, reads);
+        collect_read_guard_sites(n.as.table_access.key, depth + 1, reads);
+        return;
+    }
+    case NodeType::BinaryOp:
+        collect_read_guard_sites(n.as.bin_op.left, depth + 1, reads);
+        collect_read_guard_sites(n.as.bin_op.right, depth + 1, reads);
+        return;
+    case NodeType::UnaryOp:
+        collect_read_guard_sites(n.as.unary_op.expr, depth + 1, reads);
+        return;
+    case NodeType::ParenExpression:
+        collect_read_guard_sites(n.as.paren_expr.expr, depth + 1, reads);
+        return;
+    case NodeType::CallExpression:
+        collect_read_guard_sites(n.as.call_expr.target, depth + 1, reads);
+        for (uint32_t i = 0; i < n.as.call_expr.arg_count; ++i)
+            collect_read_guard_sites(ctx.block_statements[n.as.call_expr.first_arg + i], depth + 1, reads);
+        return;
+    case NodeType::IntrinsicCall:
+        for (uint32_t i = 0; i < n.as.intrinsic_call.arg_count; ++i)
+            collect_read_guard_sites(ctx.block_statements[n.as.intrinsic_call.first_arg + i], depth + 1, reads);
+        return;
+    case NodeType::TableConstructor:
+        for (uint32_t i = 0; i < n.as.table_cons.count; ++i) {
+            collect_read_guard_sites(ctx.block_statements[n.as.table_cons.first_item + i * 2], depth + 1, reads);
+            collect_read_guard_sites(ctx.block_statements[n.as.table_cons.first_item + i * 2 + 1], depth + 1, reads);
+        }
+        return;
+    default:
+        return;
+    }
+}
+
+//------------------ emit_statement_guards: one table + array_size guard for repeated constant-index reads
+void CodeEmitter::emit_statement_guards(uint32_t stmt_idx, std::vector<uint32_t> &added) {
+    if (stmt_idx >= ctx.nodes.size())
+        return;
+    const auto &st = ctx.nodes[stmt_idx];
+    std::map<std::string, std::vector<std::pair<uint32_t, uint32_t>>> reads;
+    auto add_values = [&](uint32_t first, uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i)
+            collect_read_guard_sites(ctx.block_statements[first + i], 0, reads);
+    };
+    switch (st.type) {
+    case NodeType::LocalDecl:
+        add_values(st.as.local_decl.first_value, st.as.local_decl.value_count);
+        break;
+    case NodeType::GlobalDeclStatement:
+        add_values(st.as.global_decl.first_value, st.as.global_decl.value_count);
+        break;
+    case NodeType::Assignment:
+        add_values(st.as.assign.first_value, st.as.assign.value_count);
+        for (uint32_t i = 0; i < st.as.assign.target_count; ++i)
+            collect_read_guard_sites(ctx.block_statements[st.as.assign.first_target + i], 0, reads);
+        break;
+    case NodeType::ReturnStatement:
+        add_values(st.as.return_stmt.first_value, st.as.return_stmt.value_count);
+        break;
+    case NodeType::CallExpression:
+        collect_read_guard_sites(stmt_idx, 0, reads);
+        break;
+    default:
+        return;
+    }
+    uint32_t _gi = 0;
+    for (auto &kv : reads) {
+        if (kv.second.size() < 2)
+            continue;
+        bool boxed = false;
+        std::string_view cpp;
+        if (!is_local(kv.first, boxed, cpp) || boxed)
+            continue;
+        uint32_t maxk = 0;
+        for (auto &r : kv.second)
+            maxk = std::max(maxk, r.second);
+        std::string g = "_tg" + std::to_string(stmt_idx) + "_" + std::to_string(_gi);
+        std::string v = "_tgv" + std::to_string(stmt_idx) + "_" + std::to_string(_gi);
+        ++_gi;
+        out << "clx::LTable* " << g << " = nullptr;\n";
+        out << "{ clx::LValue " << v << " = l_" << cpp << "; if (" << v << ".type == clx::ValueType::Table) { " << g
+            << " = static_cast<clx::LTable*>(" << v << ".as_pointer()); if (" << g << "->array_size < " << maxk
+            << ") " << g << " = nullptr; } }\n";
+        for (auto &r : kv.second) {
+            state.table_read_guards[r.first] = g;
+            added.push_back(r.first);
+        }
+    }
 }
 
 //------------------ emitBlock: handles NodeType::Block
@@ -645,11 +894,15 @@ void CodeEmitter::emitBlock(const ASTNode &node, uint32_t node_idx, DeferredBloc
         if (stmt.type == NodeType::CallExpression) {
             out << "#line " << stmt.line << " \"" << ctx.filename << "\"\n";
         }
-        if (stmt.line > 0 && !state.in_fast_function) {
+        if (stmt.line > 0 && !state.in_fast_function && stmt_idx != state.suppress_stmt_site) {
             std::string _ssite = emit_call_site(stmt.line, false, false);
             out << "L->current_site = " << _ssite << ";\n";
         }
+        std::vector<uint32_t> _guard_added;
+        emit_statement_guards(stmt_idx, _guard_added);
         emit_node(stmt_idx);
+        for (uint32_t _gn : _guard_added)
+            state.table_read_guards.erase(_gn);
         if (stmt.type != NodeType::Block && stmt.type != NodeType::Assignment
             && stmt.type != NodeType::GlobalDeclStatement && stmt.type != NodeType::LocalDecl
             && stmt.type != NodeType::BreakStatement && stmt.type != NodeType::ReturnStatement
@@ -842,6 +1095,157 @@ void CodeEmitter::emit_multi_impl_def(std::string_view name, uint32_t v_idx, uin
     out << ";\n";
 }
 
+//------------------ function_fast_unwind_safe: true when a longjmp can skip this generated body safely
+bool CodeEmitter::function_fast_unwind_safe(uint32_t func_node_idx) {
+    if (func_node_idx >= ctx.nodes.size())
+        return false;
+    const ASTNode &fn = ctx.nodes[func_node_idx];
+    if (fn.type != NodeType::FunctionDef || fn.as.func_def.is_vararg)
+        return false;
+    bool ok = true;
+    auto check_name = [&](std::string_view nm) {
+        if (state.string_builders.count(nm) && !state.global_string_builders.count(nm)
+            && !state.module_string_builders.count(nm))
+            ok = false;
+    };
+    for (uint32_t i = 0; i < fn.as.func_def.param_count && ok; ++i) {
+        uint32_t p = ctx.block_statements[fn.as.func_def.first_param + i];
+        if (p >= ctx.nodes.size() || ctx.nodes[p].type != NodeType::Identifier) {
+            ok = false;
+            break;
+        }
+        if (ctx.nodes[p].as.ident.is_captured)
+            ok = false;
+        check_name(std::string_view(ctx.nodes[p].as.ident.name, ctx.nodes[p].as.ident.length));
+    }
+    auto scan = [&](auto &self, uint32_t idx) -> void {
+        if (!ok || idx >= ctx.nodes.size())
+            return;
+        const ASTNode &n = ctx.nodes[idx];
+        switch (n.type) {
+        case NodeType::FunctionDef:
+        case NodeType::Vararg:
+        case NodeType::TableConstructor:
+        case NodeType::GenericForStatement:
+            ok = false;
+            return;
+        case NodeType::BinaryOp:
+            if (n.as.bin_op.op == static_cast<int>(BinaryOp::Concat)) {
+                ok = false;
+                return;
+            }
+            self(self, n.as.bin_op.left);
+            self(self, n.as.bin_op.right);
+            return;
+        case NodeType::UnaryOp:
+            self(self, n.as.unary_op.expr);
+            return;
+        case NodeType::ParenExpression:
+            self(self, n.as.paren_expr.expr);
+            return;
+        case NodeType::TableAccess:
+            self(self, n.as.table_access.table);
+            self(self, n.as.table_access.key);
+            return;
+        case NodeType::CallExpression: {
+            if (n.as.call_expr.arg_count > 0) {
+                uint32_t last = ctx.block_statements[n.as.call_expr.first_arg + n.as.call_expr.arg_count - 1];
+                if (last < ctx.nodes.size()
+                    && (ctx.nodes[last].type == NodeType::CallExpression || ctx.nodes[last].type == NodeType::Vararg)) {
+                    ok = false;
+                    return;
+                }
+            }
+            self(self, n.as.call_expr.target);
+            for (uint32_t i = 0; i < n.as.call_expr.arg_count && ok; ++i)
+                self(self, ctx.block_statements[n.as.call_expr.first_arg + i]);
+            return;
+        }
+        case NodeType::IntrinsicCall:
+            for (uint32_t i = 0; i < n.as.intrinsic_call.arg_count && ok; ++i)
+                self(self, ctx.block_statements[n.as.intrinsic_call.first_arg + i]);
+            return;
+        case NodeType::Block:
+            for (uint32_t i = 0; i < n.as.block.count && ok; ++i)
+                self(self, ctx.block_statements[n.as.block.first_statement + i]);
+            return;
+        case NodeType::LocalDecl: {
+            for (uint32_t i = 0; i < n.as.local_decl.ident_count && ok; ++i) {
+                uint32_t id = ctx.block_statements[n.as.local_decl.first_ident + i];
+                if (id >= ctx.nodes.size() || ctx.nodes[id].type != NodeType::Identifier) {
+                    ok = false;
+                    return;
+                }
+                const auto &idn = ctx.nodes[id].as.ident;
+                if (idn.is_captured || idn.attr == Attribute::Close) {
+                    ok = false;
+                    return;
+                }
+                check_name(std::string_view(idn.name, idn.length));
+            }
+            for (uint32_t i = 0; i < n.as.local_decl.value_count && ok; ++i)
+                self(self, ctx.block_statements[n.as.local_decl.first_value + i]);
+            return;
+        }
+        case NodeType::GlobalDeclStatement:
+            if (n.as.global_decl.attr == Attribute::Close) {
+                ok = false;
+                return;
+            }
+            for (uint32_t i = 0; i < n.as.global_decl.value_count && ok; ++i)
+                self(self, ctx.block_statements[n.as.global_decl.first_value + i]);
+            return;
+        case NodeType::Assignment:
+            for (uint32_t i = 0; i < n.as.assign.target_count && ok; ++i)
+                self(self, ctx.block_statements[n.as.assign.first_target + i]);
+            for (uint32_t i = 0; i < n.as.assign.value_count && ok; ++i)
+                self(self, ctx.block_statements[n.as.assign.first_value + i]);
+            return;
+        case NodeType::ReturnStatement:
+            if (n.as.return_stmt.value_count > 1) {
+                ok = false;
+                return;
+            }
+            for (uint32_t i = 0; i < n.as.return_stmt.value_count && ok; ++i)
+                self(self, ctx.block_statements[n.as.return_stmt.first_value + i]);
+            return;
+        case NodeType::IfStatement:
+            self(self, n.as.if_stmt.condition);
+            self(self, n.as.if_stmt.then_block);
+            if (n.as.if_stmt.else_block != 0xFFFFFFFF)
+                self(self, n.as.if_stmt.else_block);
+            return;
+        case NodeType::WhileStatement:
+            self(self, n.as.while_stmt.condition);
+            self(self, n.as.while_stmt.body_block);
+            return;
+        case NodeType::RepeatStatement:
+            self(self, n.as.repeat_stmt.body_block);
+            self(self, n.as.repeat_stmt.condition);
+            return;
+        case NodeType::ForStatement:
+            self(self, n.as.for_stmt.start_expr);
+            self(self, n.as.for_stmt.limit_expr);
+            self(self, n.as.for_stmt.step_expr);
+            self(self, n.as.for_stmt.body_block);
+            return;
+        case NodeType::DoStatement:
+            self(self, n.as.do_stmt.body_block);
+            return;
+        case NodeType::Identifier: {
+            const auto &idn = n.as.ident;
+            check_name(std::string_view(idn.name, idn.length));
+            return;
+        }
+        default:
+            return;
+        }
+    };
+    if (fn.as.func_def.body_block != 0xFFFFFFFF)
+        scan(scan, fn.as.func_def.body_block);
+    return ok;
+}
+
 //------------------ emitFunctionDef: handles NodeType::FunctionDef
 void CodeEmitter::emitFunctionDef(const ASTNode &node, uint32_t node_idx) {
     bool is_raw = state.emit_raw_lambda;
@@ -850,6 +1254,14 @@ void CodeEmitter::emitFunctionDef(const ASTNode &node, uint32_t node_idx) {
     bool is_native = state.emit_native_impl || is_multi;
     //------------------ is_dbl: triple-bound overload body, params bound from (double, int-flag, int-shadow) triples
     bool is_dbl = state.emit_dbl_impl;
+    //------------------ fast_safe: the closure body can take the longjmp error path under pcall
+    bool fast_safe = !is_raw && !is_fast && !is_native && !node.as.func_def.is_vararg && !is_dbl
+        && function_fast_unwind_safe(node_idx);
+    bool saved_emit_raw = state.emit_raw_lambda;
+    bool saved_emit_fast = state.emit_fast_lambda;
+    bool saved_emit_native = state.emit_native_impl;
+    bool saved_emit_multi = state.emit_multi_impl;
+    bool saved_emit_dbl = state.emit_dbl_impl;
     //------------------ a nested closure returns MultiValue even inside a fast function, so the fast path is saved and restored
     bool saved_in_fast_function = state.in_fast_function;
     std::string_view saved_fast_func_name = state.current_fast_func;
@@ -923,7 +1335,13 @@ void CodeEmitter::emitFunctionDef(const ASTNode &node, uint32_t node_idx) {
 
         locals.resize(prev_locals);
         state.native_numbers.resize(prev_native_count);
-        state.in_function_def = false;
+        state.current_vararg_table = prev_vararg_table;
+        state.in_function_def = prev_in_func;
+        state.emit_raw_lambda = saved_emit_raw;
+        state.emit_fast_lambda = saved_emit_fast;
+        state.emit_native_impl = saved_emit_native;
+        state.emit_multi_impl = saved_emit_multi;
+        state.emit_dbl_impl = saved_emit_dbl;
         state.direct_callables = std::move(saved_direct_callables);
         state.fast_callables = std::move(saved_fast_callables);
         state.native_emitted = std::move(saved_native_emitted);
@@ -943,8 +1361,9 @@ void CodeEmitter::emitFunctionDef(const ASTNode &node, uint32_t node_idx) {
         //------------------ native impls are entered lambda-to-lambda (self(self, ...)), bypassing the call wrappers' depth check
         out << "clx::stack_check(L);\n";
         //------------------ the impl is a lambda, not a closure, so globals need the function's own _ENV rather than the capture
-        out << "clx::LValue _ENV = (L->current_func && L->current_func->env) ? clx::LValue(clx::ValueType::Table, "
-               "L->current_func->env) : clx::LValue(clx::ValueType::Table, L->_G);\n";
+        if (body_uses_env(ctx, node.as.func_def.body_block))
+            out << "clx::LValue _ENV = (L->current_func && L->current_func->env) ? clx::LValue(clx::ValueType::Table, "
+                   "L->current_func->env) : clx::LValue(clx::ValueType::Table, L->_G);\n";
         out << "clx::Frame<16> _fr(L);\n";
         uint32_t prev_func_idx_n = state.current_func_idx;
         state.current_func_idx = node_idx;
@@ -1006,6 +1425,7 @@ void CodeEmitter::emitFunctionDef(const ASTNode &node, uint32_t node_idx) {
             }
             bool nparam_is_boxed = is_cap && !state.constant_upvalues.count(pname);
             locals.push_back({ pname, cpp_name, nparam_is_boxed });
+            locals.back().has_csnap = is_cap && !nparam_is_boxed && !state.pure_numeric_arrays.count(pname);
             if (state.string_builders.count(pname) && !state.global_string_builders.count(pname)
                 && !state.module_string_builders.count(pname))
                 locals.back().has_sb = true;
@@ -1024,7 +1444,13 @@ void CodeEmitter::emitFunctionDef(const ASTNode &node, uint32_t node_idx) {
         state.native_numbers.resize(prev_native_count_n);
         state.current_func_idx = prev_func_idx_n;
         state.current_arena_func = saved_arena_native;
+        state.current_vararg_table = prev_vararg_table;
         state.in_function_def = prev_in_func;
+        state.emit_raw_lambda = saved_emit_raw;
+        state.emit_fast_lambda = saved_emit_fast;
+        state.emit_native_impl = saved_emit_native;
+        state.emit_multi_impl = saved_emit_multi;
+        state.emit_dbl_impl = saved_emit_dbl;
         state.in_native_impl = saved_in_native;
         state.current_native_func = saved_native_func;
         state.native_emitted = std::move(saved_native_emitted);
@@ -1046,14 +1472,95 @@ void CodeEmitter::emitFunctionDef(const ASTNode &node, uint32_t node_idx) {
         return;
     }
 
+    bool one_body = false;
+    if (!is_native && !is_fast && !node.as.func_def.is_vararg
+        && node.as.func_def.body_block != 0xFFFFFFFF) {
+        //------------------ a body where every reachable return yields exactly one value (and no path falls off the end) can expose a direct one-value invoke, so method calls skip MultiValue
+        auto ret_value_single = [&](uint32_t expr) -> bool {
+            while (expr < ctx.nodes.size() && ctx.nodes[expr].type == NodeType::ParenExpression) {
+                if (ctx.nodes[expr].as.paren_expr.expr < ctx.nodes.size()
+                    && ctx.nodes[ctx.nodes[expr].as.paren_expr.expr].type == NodeType::CallExpression)
+                    return false;
+                expr = ctx.nodes[expr].as.paren_expr.expr;
+            }
+            if (expr >= ctx.nodes.size())
+                return false;
+            const NodeType et = ctx.nodes[expr].type;
+            return et != NodeType::CallExpression && et != NodeType::Vararg;
+        };
+        //------------------ every return anywhere in the body must yield exactly one non-call value: a multi-value return in any branch rejects the one-value body mode.
+        auto all_returns_single = [&](auto &self, uint32_t nidx) -> bool {
+            if (nidx >= ctx.nodes.size())
+                return false;
+            const ASTNode &n = ctx.nodes[nidx];
+            switch (n.type) {
+            case NodeType::ReturnStatement:
+                return n.as.return_stmt.value_count == 1
+                    && n.as.return_stmt.first_value != 0xFFFFFFFF
+                    && ret_value_single(ctx.block_statements[n.as.return_stmt.first_value]);
+            case NodeType::IfStatement:
+                if (!self(self, n.as.if_stmt.then_block))
+                    return false;
+                if (n.as.if_stmt.else_block != 0xFFFFFFFF && !self(self, n.as.if_stmt.else_block))
+                    return false;
+                return true;
+            case NodeType::DoStatement:
+                return self(self, n.as.do_stmt.body_block);
+            case NodeType::WhileStatement:
+                return self(self, n.as.while_stmt.body_block);
+            case NodeType::RepeatStatement:
+                return self(self, n.as.repeat_stmt.body_block);
+            case NodeType::ForStatement:
+                return self(self, n.as.for_stmt.body_block);
+            case NodeType::GenericForStatement:
+                return self(self, n.as.generic_for.body_block);
+            case NodeType::Block:
+                for (uint32_t i = 0; i < n.as.block.count; ++i)
+                    if (!self(self, ctx.block_statements[n.as.block.first_statement + i]))
+                        return false;
+                return true;
+            default:
+                return true;
+            }
+        };
+        //------------------ the body must return on every path (no fall-through), so the one-value wrapper never changes the result count of a body that ends implicitly.
+        auto always_returns = [&](auto &self, uint32_t nidx) -> bool {
+            if (nidx >= ctx.nodes.size())
+                return false;
+            const ASTNode &n = ctx.nodes[nidx];
+            switch (n.type) {
+            case NodeType::ReturnStatement:
+                return true;
+            case NodeType::IfStatement:
+                return n.as.if_stmt.else_block != 0xFFFFFFFF && self(self, n.as.if_stmt.then_block)
+                    && self(self, n.as.if_stmt.else_block);
+            case NodeType::DoStatement:
+                return self(self, n.as.do_stmt.body_block);
+            case NodeType::Block:
+                for (uint32_t i = 0; i < n.as.block.count; ++i)
+                    if (self(self, ctx.block_statements[n.as.block.first_statement + i]))
+                        return true;
+                return false;
+            default:
+                return false;
+            }
+        };
+        const ASTNode &body = ctx.nodes[node.as.func_def.body_block];
+        if (body.type == NodeType::Block && all_returns_single(all_returns_single, node.as.func_def.body_block)
+            && always_returns(always_returns, node.as.func_def.body_block)) {
+            one_body = true;
+        }
+    }
+
     if (!is_raw)
-        out << "L->create_closure(";
+        out << "L->create_closure_lua(";
     if (!state.ref_capture.empty()) {
         out << "[=, &" << state.ref_capture << "]";
     } else {
         out << "[=]";
     }
-    out << "(clx::LState* L, const clx::LValue* args, size_t arg_count) mutable -> clx::MultiValue {\n";
+    out << "(clx::LState* L, const clx::LValue* args, size_t arg_count) mutable -> "
+        << (one_body ? "clx::LValue {\n" : "clx::MultiValue {\n");
     if (!state.raw_lambda_cell.empty()) {
         bool param_shadows = false;
         for (uint32_t pi = 0; pi < node.as.func_def.param_count; ++pi) {
@@ -1068,8 +1575,6 @@ void CodeEmitter::emitFunctionDef(const ASTNode &node, uint32_t node_idx) {
         if (!param_shadows)
             out << "const clx::LValue& l_" << state.raw_lambda_cell << " = *l_" << state.raw_lambda_cell << "_cell;\n";
     }
-    out << "clx::LValue _ENV = (L->current_func && L->current_func->env) ? clx::LValue(clx::ValueType::Table, "
-           "L->current_func->env) : clx::LValue(clx::ValueType::Table, L->_G);\n";
 
     uint32_t saved_arena_func = state.current_arena_func;
     if (state.arena_table_sizes.count(node_idx)) {
@@ -1090,6 +1595,8 @@ void CodeEmitter::emitFunctionDef(const ASTNode &node, uint32_t node_idx) {
     uint32_t prev_func_idx = state.current_func_idx;
     state.current_func_idx = node_idx;
     out << "clx::Frame<16> _fr(L);\n";
+    if (node.as.func_def.is_vararg)
+        out << "for (size_t _vi = 0; _vi < _va_count; ++_vi) _fr.push(_va_args[_vi]);\n";
 
     size_t prev_native_count_for_params = state.native_numbers.size();
 
@@ -1192,6 +1699,7 @@ void CodeEmitter::emitFunctionDef(const ASTNode &node, uint32_t node_idx) {
         bool is_cap = ctx.nodes[p_idx].as.ident.is_captured;
         bool param_is_boxed = is_cap && !state.constant_upvalues.count(pname);
         locals.push_back({ pname, cpp_name, param_is_boxed });
+        locals.back().has_csnap = is_cap && !param_is_boxed && !state.pure_numeric_arrays.count(pname);
         if (state.string_builders.count(pname) && !state.global_string_builders.count(pname)
             && !state.module_string_builders.count(pname))
             locals.back().has_sb = true;
@@ -1208,14 +1716,22 @@ void CodeEmitter::emitFunctionDef(const ASTNode &node, uint32_t node_idx) {
         locals.push_back({ vaname, vararg_cpp_name, false });
     }
 
+    bool saved_one_value_body = state.in_one_value_body;
+    state.in_one_value_body = one_body;
     if (node.as.func_def.body_block != 0xFFFFFFFF) {
         emit_node(node.as.func_def.body_block);
     }
+    state.in_one_value_body = saved_one_value_body;
 
     locals.resize(prev_locals);
     state.native_numbers.resize(prev_native_count_for_params);
     state.current_vararg_table = prev_vararg_table;
     state.in_function_def = prev_in_func;
+    state.emit_raw_lambda = saved_emit_raw;
+    state.emit_fast_lambda = saved_emit_fast;
+    state.emit_native_impl = saved_emit_native;
+    state.emit_multi_impl = saved_emit_multi;
+    state.emit_dbl_impl = saved_emit_dbl;
     state.in_native_impl = saved_in_native;
     state.current_native_func = saved_native_func;
     state.native_emitted = std::move(saved_native_emitted);
@@ -1230,15 +1746,79 @@ void CodeEmitter::emitFunctionDef(const ASTNode &node, uint32_t node_idx) {
     if (state.arena_table_sizes.count(node_idx))
         out << "clx::arena_reset(&_arena);\n";
     state.current_arena_func = saved_arena_func;
-    out << "return clx::MultiValue();\n";
+    out << (one_body ? "return clx::LValue();\n" : "return clx::MultiValue();\n");
     out << "}";
     if (!is_raw) {
         out << ", static_cast<clx::LTable*>(" << env_cpp() << ".as_pointer())";
-        std::string cells = gc_cells_arg(std::string(state.raw_lambda_cell));
+        std::string cells = gc_cells_arg(std::string(state.raw_lambda_cell), node_idx);
         if (!cells.empty())
             out << ", " << cells;
+        if (fast_safe)
+            out << ", true";
         out << ")";
     }
+}
+
+//------------------ try_emit_sb_return_concat: append trailing string literals to a builder and intern once
+bool CodeEmitter::try_emit_sb_return_concat(uint32_t node_idx, uint32_t v_idx) {
+    v_idx = unwrap_parens(ctx, v_idx);
+    if (v_idx >= ctx.nodes.size() || ctx.nodes[v_idx].type != NodeType::BinaryOp
+        || ctx.nodes[v_idx].as.bin_op.op != static_cast<int>(BinaryOp::Concat))
+        return false;
+
+    uint32_t base = 0xFFFFFFFF;
+    std::vector<std::string_view> tails;
+    bool ok = true;
+    auto collect = [&](auto &self, uint32_t i) -> void {
+        if (!ok)
+            return;
+        i = unwrap_parens(ctx, i);
+        if (i >= ctx.nodes.size()) {
+            ok = false;
+            return;
+        }
+        const auto &n = ctx.nodes[i];
+        if (n.type == NodeType::BinaryOp && n.as.bin_op.op == static_cast<int>(BinaryOp::Concat)) {
+            self(self, n.as.bin_op.left);
+            self(self, n.as.bin_op.right);
+        } else if (base == 0xFFFFFFFF) {
+            if (n.type != NodeType::Identifier || n.as.ident.is_global || n.as.ident.is_captured) {
+                ok = false;
+                return;
+            }
+            base = i;
+        } else if (n.type == NodeType::String) {
+            tails.emplace_back(n.as.string.text, n.as.string.length);
+        } else {
+            ok = false;
+        }
+    };
+    collect(collect, v_idx);
+    if (!ok || base == 0xFFFFFFFF || tails.empty())
+        return false;
+
+    std::string_view name(ctx.nodes[base].as.ident.name, ctx.nodes[base].as.ident.length);
+    if (!state.string_builders.count(name) || state.global_string_builders.count(name)
+        || state.module_string_builders.count(name))
+        return false;
+    bool found = false;
+    for (auto it = locals.rbegin(); it != locals.rend(); ++it) {
+        if (it->name == name) {
+            if (!it->has_sb || it->is_boxed)
+                return false;
+            found = true;
+            break;
+        }
+    }
+    if (!found)
+        return false;
+
+    out << "if (sb_" << name << ".empty()) sb_" << name << ".append(L, l_" << name << ");\n";
+    for (std::string_view s : tails) {
+        out << "sb_" << name << ".append(\"" << cpp_escape(s) << "\", " << s.size() << ");\n";
+    }
+    out << "clx::LValue _rv_" << node_idx << " = clx::LValue(sb_" << name << ".to_string(L));\n";
+    return true;
 }
 
 //------------------ emitReturnStatement: handles NodeType::ReturnStatement
@@ -1246,6 +1826,20 @@ void CodeEmitter::emitReturnStatement(const ASTNode &node, uint32_t node_idx) {
     out << "#line " << node.line << " \"" << ctx.filename << "\"\n";
     uint32_t v_count = node.as.return_stmt.value_count;
     uint32_t first_v = node.as.return_stmt.first_value;
+
+    if (state.in_one_value_body) {
+        if (v_count == 0) {
+            out << "return clx::LValue();\n";
+            return;
+        }
+        out << "clx::LValue _rv_one = ";
+        emit_node(ctx.block_statements[first_v]);
+        out << ";\n";
+        if (state.current_arena_func != 0xFFFFFFFF)
+            out << "clx::arena_reset(&_arena);\n";
+        out << "return _rv_one;\n";
+        return;
+    }
 
     //------------------ frames unlink by RAII at return, so the return expression is evaluated with the full root set live
     if (state.in_fast_function) {
@@ -1277,16 +1871,27 @@ void CodeEmitter::emitReturnStatement(const ASTNode &node, uint32_t node_idx) {
             }
             out << "};\n";
         } else if (v_count == 1) {
-            out << "return ";
             uint32_t rv = ctx.block_statements[first_v];
+            bool emitted_tuple_call = false;
             if (rv < ctx.nodes.size() && ctx.nodes[rv].type == NodeType::CallExpression) {
                 const auto &ce = ctx.nodes[rv].as.call_expr;
-                std::string_view callee(ctx.nodes[ce.target].as.ident.name, ctx.nodes[ce.target].as.ident.length);
-                emit_multi_call(callee, ce.first_arg, ce.arg_count);
-            } else {
-                emit_native(rv);
+                if (ce.target < ctx.nodes.size() && ctx.nodes[ce.target].type == NodeType::Identifier
+                    && !ctx.nodes[ce.target].as.ident.is_global) {
+                    std::string_view callee(ctx.nodes[ce.target].as.ident.name, ctx.nodes[ce.target].as.ident.length);
+                    out << "return ";
+                    emit_multi_call(callee, ce.first_arg, ce.arg_count);
+                    out << ";\n";
+                    emitted_tuple_call = true;
+                }
             }
-            out << ";\n";
+            if (!emitted_tuple_call) {
+                out << "return ClxTup" << state.current_multi_count << "{static_cast<double>(";
+                emit_native(rv);
+                out << ")";
+                for (uint32_t z = 1; z < state.current_multi_count; ++z)
+                    out << ", 0.0";
+                out << "};\n";
+            }
         } else {
             out << "return ClxTup" << state.current_multi_count << "{";
             for (uint32_t z = 0; z < state.current_multi_count; ++z)
@@ -1302,6 +1907,9 @@ void CodeEmitter::emitReturnStatement(const ASTNode &node, uint32_t node_idx) {
             out << "clx::arena_reset(&_arena);\n";
         if (v_count == 0) {
             out << "return clx::LValue();\n";
+        } else if (v_count == 1 && state.current_arena_func == 0xFFFFFFFF
+            && try_emit_sb_return_concat(node_idx, ctx.block_statements[first_v])) {
+            out << "return _rv_" << node_idx << ";\n";
         } else {
             out << "clx::LValue _rv_" << node_idx << " = ";
             emit_node(ctx.block_statements[first_v]);
@@ -1319,6 +1927,15 @@ void CodeEmitter::emitReturnStatement(const ASTNode &node, uint32_t node_idx) {
         } else {
             out << "return clx::LValue();\n";
         }
+        return;
+    }
+
+    if (v_count == 1 && state.current_arena_func == 0xFFFFFFFF
+        && try_emit_sb_return_concat(node_idx, ctx.block_statements[first_v])) {
+        if (state.in_function_def)
+            out << "return clx::MultiValue(_rv_" << node_idx << ");\n";
+        else
+            out << "return _rv_" << node_idx << ";\n";
         return;
     }
 
@@ -1432,32 +2049,44 @@ void CodeEmitter::emitReturnStatement(const ASTNode &node, uint32_t node_idx) {
         }
 
         if (last_expands) {
+            bool last_raw_vararg = ctx.nodes[last_arg].type == NodeType::Vararg && state.current_vararg_table.empty();
+            bool pure_vararg_call = last_raw_vararg && call_node.as.call_expr.arg_count == 1;
             out << "    size_t _ssave_dyn = _fr.mark();\n";
-            out << "    clx::DynArgs _dyn_buf;\n";
-            for (uint32_t a = 0; a < call_node.as.call_expr.arg_count - 1; ++a) {
-                if (a > 0)
-                    out << "    _fr.push(_dyn_buf[" << (a - 1) << "]);\n";
-                out << "    _dyn_buf.push_back(";
-                emit_node(ctx.block_statements[call_node.as.call_expr.first_arg + a]);
-                out << ");\n";
+            if (!pure_vararg_call) {
+                out << "    clx::DynArgs _dyn_buf;\n";
+                for (uint32_t a = 0; a < call_node.as.call_expr.arg_count - 1; ++a) {
+                    if (a > 0)
+                        out << "    _fr.push(_dyn_buf[" << (a - 1) << "]);\n";
+                    out << "    _dyn_buf.push_back(";
+                    emit_node(ctx.block_statements[call_node.as.call_expr.first_arg + a]);
+                    out << ");\n";
+                }
+                if (call_node.as.call_expr.arg_count > 1)
+                    out << "    _fr.push(_dyn_buf[" << (call_node.as.call_expr.arg_count - 2) << "]);\n";
+                if (last_raw_vararg) {
+                    out << "    for (size_t _va_i = 0; _va_i < _va_count; ++_va_i) _dyn_buf.push_back(_va_args[_va_i]);\n";
+                } else {
+                    state.expect_multivalue = true;
+                    out << "    clx::MultiValue _mret = ";
+                    emit_node(last_arg);
+                    out << ";\n";
+                    state.expect_multivalue = false;
+                    out << "    for (size_t _mi = 0; _mi < _mret.count; ++_mi) _dyn_buf.push_back(_mret[_mi]);\n";
+                }
             }
-            state.expect_multivalue = true;
-            out << "    clx::MultiValue _mret = ";
-            emit_node(last_arg);
-            out << ";\n";
-            state.expect_multivalue = false;
-            out << "    for (size_t _mi = 0; _mi < _mret.count; ++_mi) _dyn_buf.push_back(_mret[_mi]);\n";
+            const char *call_args_expr = pure_vararg_call ? "_va_args" : "_dyn_buf.data()";
+            const char *call_count_expr = pure_vararg_call ? "_va_count" : "_dyn_buf.size()";
             if (is_direct) {
                 if (state.in_function_def) {
                     if (state.current_arena_func != 0xFFFFFFFF)
                         out << "    clx::arena_reset(&_arena);\n";
-                    out << "    for (size_t i = 0; i < _dyn_buf.size(); ++i) _fr.push(_dyn_buf[i]);\n";
-                    out << "    clx::MultiValue _res = clx::call_cfunc_direct(L, " << impl_call(fname)
-                        << ", _dyn_buf.data(), _dyn_buf.size());\n";
+                    out << "    for (size_t i = 0; i < " << call_count_expr << "; ++i) _fr.push(" << call_args_expr << "[i]);\n";
+                    out << "    clx::MultiValue _res = clx::call_cfunc_direct(L, " << impl_call(fname) << ", "
+                        << call_args_expr << ", " << call_count_expr << ");\n";
                     out << "    return _res;\n";
                 } else {
-                    out << "    clx::MultiValue _res = clx::call_cfunc_direct(L, " << impl_call(fname)
-                        << ", _dyn_buf.data(), _dyn_buf.size());\n";
+                    out << "    clx::MultiValue _res = clx::call_cfunc_direct(L, " << impl_call(fname) << ", "
+                        << call_args_expr << ", " << call_count_expr << ");\n";
                     out << "    _fr.restore(_ssave_dyn);\n";
                     out << "    return (_res.count > 0) ? _res[0] : clx::LValue();\n";
                 }
@@ -1465,26 +2094,30 @@ void CodeEmitter::emitReturnStatement(const ASTNode &node, uint32_t node_idx) {
                 && state.reassigned_vars.count(std::string(fname)) == 0) {
                 const std::string &_bi_cf = state.builtin_aliases.at(std::string(fname));
                 if (state.in_function_def) {
-                    out << "    clx::MultiValue _res = clx::call_cfunc_rooted(L, clx::" << _bi_cf
-                        << ", _dyn_buf.data(), _dyn_buf.size());\n";
+                    out << "    clx::MultiValue _res = clx::call_cfunc_rooted(L, clx::" << _bi_cf << ", " << call_args_expr
+                        << ", " << call_count_expr << ");\n";
                     out << "    return _res;\n";
                 } else {
-                    out << "    clx::MultiValue _res = clx::call_cfunc_rooted(L, clx::" << _bi_cf
-                        << ", _dyn_buf.data(), _dyn_buf.size());\n";
+                    out << "    clx::MultiValue _res = clx::call_cfunc_rooted(L, clx::" << _bi_cf << ", " << call_args_expr
+                        << ", " << call_count_expr << ");\n";
                     out << "    _fr.restore(_ssave_dyn);\n";
                     out << "    return (_res.count > 0) ? _res[0] : clx::LValue();\n";
                 }
             } else if (state.in_function_def) {
                 if (state.current_arena_func != 0xFFFFFFFF)
                     out << "    clx::arena_reset(&_arena);\n";
-                out << "    clx::MultiValue _res = clx::call_function_rooted(L, ";
+                if (!pure_vararg_call)
+                    out << "    for (size_t _mi_r = 0; _mi_r < _dyn_buf.size(); ++_mi_r) _fr.push(_dyn_buf[_mi_r]);\n";
+                out << "    clx::MultiValue _res = clx::call_lua(L, ";
                 emit_node(tgt);
-                out << ", _dyn_buf.data(), _dyn_buf.size(), " << _cs << ");\n";
+                out << ", " << call_args_expr << ", " << call_count_expr << ", " << _cs << ");\n";
                 out << "    return _res;\n";
             } else {
-                out << "    clx::MultiValue _res = clx::call_function_rooted(L, ";
+                if (!pure_vararg_call)
+                    out << "    for (size_t _mi_r = 0; _mi_r < _dyn_buf.size(); ++_mi_r) _fr.push(_dyn_buf[_mi_r]);\n";
+                out << "    clx::MultiValue _res = clx::call_lua(L, ";
                 emit_node(tgt);
-                out << ", _dyn_buf.data(), _dyn_buf.size(), " << _cs << ");\n";
+                out << ", " << call_args_expr << ", " << call_count_expr << ", " << _cs << ");\n";
                 out << "    _fr.restore(_ssave_dyn);\n";
                 out << "    return (_res.count > 0) ? _res[0] : clx::LValue();\n";
             }
@@ -1493,11 +2126,17 @@ void CodeEmitter::emitReturnStatement(const ASTNode &node, uint32_t node_idx) {
                 out << "    size_t _ssave_ret = _fr.mark();\n";
                 out << "    clx::LValue args_" << last_v_idx << "[" << call_node.as.call_expr.arg_count << "];\n";
                 for (uint32_t a = 0; a < call_node.as.call_expr.arg_count; ++a) {
-                    if (a > 0 && arg_may_allocate(ctx, state, ctx.block_statements[call_node.as.call_expr.first_arg + a]))
-                        out << "    _fr.push(args_" << last_v_idx << "[" << (a - 1) << "]);\n";
+                    bool later_may_allocate = false;
+                    for (uint32_t b = a + 1; b < call_node.as.call_expr.arg_count; ++b) {
+                        if (arg_may_allocate(ctx, state, ctx.block_statements[call_node.as.call_expr.first_arg + b]))
+                            later_may_allocate = true;
+                    }
                     out << "    args_" << last_v_idx << "[" << a << "] = ";
                     emit_node(ctx.block_statements[call_node.as.call_expr.first_arg + a]);
                     out << ";\n";
+                    if (later_may_allocate
+                        && !arg_already_rooted(ctx, state, ctx.block_statements[call_node.as.call_expr.first_arg + a]))
+                        out << "    _fr.push(args_" << last_v_idx << "[" << a << "]);\n";
                 }
                 if (is_direct) {
                     if (state.in_function_def) {
@@ -1528,12 +2167,22 @@ void CodeEmitter::emitReturnStatement(const ASTNode &node, uint32_t node_idx) {
                 } else if (state.in_function_def) {
                     if (state.current_arena_func != 0xFFFFFFFF)
                         out << "    clx::arena_reset(&_arena);\n";
-                    out << "    clx::MultiValue _res = clx::call_function_rooted(L, ";
+                    if (arg_may_allocate(ctx, state, tgt)) {
+                        for (uint32_t _a = 0; _a < call_node.as.call_expr.arg_count; ++_a)
+                            if (!arg_already_rooted(ctx, state, ctx.block_statements[call_node.as.call_expr.first_arg + _a]))
+                                out << "    _fr.push(args_" << last_v_idx << "[" << _a << "]);\n";
+                    }
+                    out << "    clx::MultiValue _res = clx::call_lua(L, ";
                     emit_node(tgt);
                     out << ", args_" << last_v_idx << ", " << call_node.as.call_expr.arg_count << ", " << _cs << ");\n";
                     out << "    return _res;\n";
                 } else {
-                    out << "    clx::MultiValue _res = clx::call_function_rooted(L, ";
+                    if (arg_may_allocate(ctx, state, tgt)) {
+                        for (uint32_t _a = 0; _a < call_node.as.call_expr.arg_count; ++_a)
+                            if (!arg_already_rooted(ctx, state, ctx.block_statements[call_node.as.call_expr.first_arg + _a]))
+                                out << "    _fr.push(args_" << last_v_idx << "[" << _a << "]);\n";
+                    }
+                    out << "    clx::MultiValue _res = clx::call_lua(L, ";
                     emit_node(tgt);
                     out << ", args_" << last_v_idx << ", " << call_node.as.call_expr.arg_count << ", " << _cs << ");\n";
                     out << "    _fr.restore(_ssave_ret);\n";
@@ -1586,6 +2235,16 @@ void CodeEmitter::emitReturnStatement(const ASTNode &node, uint32_t node_idx) {
     }
 
     out << "{\n";
+    if (!last_is_call && !has_vararg && state.in_function_def && v_count == 1) {
+        out << "    clx::LValue _ret_val = ";
+        emit_node(ctx.block_statements[first_v]);
+        out << ";\n";
+        if (state.current_arena_func != 0xFFFFFFFF)
+            out << "    clx::arena_reset(&_arena);\n";
+        out << "    return clx::MultiValue(_ret_val);\n";
+        out << "}\n";
+        return;
+    }
     if (!last_is_call && !has_vararg) {
         out << "    size_t _rg_rbase = _fr.mark();\n";
         out << "    clx::LValue _ret_args[" << std::max(1u, v_count) << "];\n";

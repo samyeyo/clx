@@ -22,6 +22,9 @@ bool is_zero_number_literal(const ASTContext &ctx, uint32_t n_idx);
 //------------------ arguments must stay rooted until it finishes; later ones are rooted by the call helper
 bool arg_may_allocate(const ASTContext &ctx, const AnalysisState &state, uint32_t n_idx);
 
+//------------------ arg_already_rooted: this argument value is a non-GC constant or an unmodified local whose storage is already in a frame root, so an earlier call arg does not need another root entry
+bool arg_already_rooted(const ASTContext &ctx, const AnalysisState &state, uint32_t n_idx);
+
 //------------------ collect_string_builder_refs: walk an argument subtree and collect string-builder locals
 void collect_string_builder_refs(
     const ASTContext &ctx, uint32_t n_idx, const std::set<std::string_view> &sb_set, std::set<std::string_view> &out);
@@ -54,5 +57,11 @@ std::string lua_decode_string(std::string_view s);
 
 //------------------ cpp_escape: escapes a string for embedding in a C++ string literal
 std::string cpp_escape(std::string_view s);
+
+//------------------ type_tag_mask: ValueType bits for a Lua type name, 0 when the name is not a type
+uint32_t type_tag_mask(std::string_view name);
+
+//------------------ unwrap_parens: strip parentheses around an AST expression
+uint32_t unwrap_parens(const ASTContext &ctx, uint32_t idx);
 
 }

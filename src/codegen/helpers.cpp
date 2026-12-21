@@ -63,10 +63,67 @@ bool arg_may_allocate(const ASTContext &ctx, const AnalysisState &state, uint32_
     }
 }
 
+//------------------ arg_already_rooted: constants and frame-rooted locals need no extra call argument root
+bool arg_already_rooted(const ASTContext &ctx, const AnalysisState &state, uint32_t n_idx) {
+    n_idx = unwrap_parens(ctx, n_idx);
+    if (n_idx == 0xFFFFFFFF || n_idx >= ctx.nodes.size())
+        return false;
+    const auto &n = ctx.nodes[n_idx];
+    switch (n.type) {
+    case NodeType::Number:
+    case NodeType::Integer:
+    case NodeType::TrueLiteral:
+    case NodeType::FalseLiteral:
+    case NodeType::NilLiteral:
+    case NodeType::String:
+        return true;
+    case NodeType::Identifier: {
+        if (n.as.ident.is_global || n.as.ident.is_captured)
+            return false;
+        std::string_view nm(n.as.ident.name, n.as.ident.length);
+        if (state.string_builders.count(nm) || state.pure_numeric_arrays.count(nm))
+            return false;
+        if (std::find(state.native_numbers.begin(), state.native_numbers.end(), nm) != state.native_numbers.end())
+            return false;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 //------------------ lookup_builtin: maps "module.func" to its clx:: CFunc symbol name, else nullptr
 const char *lookup_builtin(std::string_view module, std::string_view func) {
     const BuiltinEntry *e = builtin_lookup(module, func);
     return e ? e->cfunc : nullptr;
+}
+
+//------------------ type_tag_mask: ValueType bits for a Lua type name, 0 when the name is not a type
+uint32_t type_tag_mask(std::string_view name) {
+    if (name == "nil")
+        return 1u << static_cast<uint32_t>(ValueType::Nil);
+    if (name == "boolean")
+        return 1u << static_cast<uint32_t>(ValueType::Boolean);
+    if (name == "number")
+        return (1u << static_cast<uint32_t>(ValueType::Int64)) | (1u << static_cast<uint32_t>(ValueType::Double));
+    if (name == "string")
+        return 1u << static_cast<uint32_t>(ValueType::String);
+    if (name == "table")
+        return 1u << static_cast<uint32_t>(ValueType::Table);
+    if (name == "function")
+        return 1u << static_cast<uint32_t>(ValueType::Function);
+    if (name == "userdata")
+        return (1u << static_cast<uint32_t>(ValueType::UserData)) | (1u << static_cast<uint32_t>(ValueType::LightUserData));
+    if (name == "thread")
+        return 1u << static_cast<uint32_t>(ValueType::Thread);
+    return 0;
+}
+
+//------------------ unwrap_parens: strip parentheses around an AST expression
+uint32_t unwrap_parens(const ASTContext &ctx, uint32_t idx) {
+    while (idx != 0xFFFFFFFF && idx < ctx.nodes.size() && ctx.nodes[idx].type == NodeType::ParenExpression)
+        idx = ctx.nodes[idx].as.paren_expr.expr;
+    return idx;
 }
 
 //------------------ collect_string_builder_refs: walk an argument subtree and
