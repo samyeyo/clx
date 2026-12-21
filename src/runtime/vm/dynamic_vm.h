@@ -5,8 +5,7 @@
 // │  dynamic_vm.h · Embedded Lua 5.5 VM         │
 // └─────────────────────────────────────────────┘
 
-#ifndef CLX_VM_DYNAMIC_H
-#define CLX_VM_DYNAMIC_H
+#pragma once
 
 #include <clx_runtime.h>
 
@@ -26,6 +25,27 @@ struct ProxyNode {
 };
 
 struct NativeBridge;
+
+//------------------ vm_protect: run a Lua-facing callback body and turn C++ exceptions into Lua errors
+template<typename Fn>
+int vm_protect(lua_State* L, Fn&& fn) {
+    try {
+        return fn();
+    } catch (const LRuntimeException& e) {
+        if (e.error_obj.type == String) {
+            lua_pushlstring(L, e.error_obj.as_string(), e.error_obj.string_len());
+        } else {
+            const char* msg = e.what();
+            lua_pushstring(L, msg ? msg : "runtime error");
+        }
+    } catch (const std::exception& e) {
+        const char* msg = e.what();
+        lua_pushstring(L, msg ? msg : "standard exception");
+    } catch (...) {
+        lua_pushliteral(L, "unknown error in Lua VM bridge");
+    }
+    return lua_error(L);
+}
 
 //------------------ BridgeNode - intrusive list node for live NativeBridge callables
 struct BridgeNode {
@@ -90,11 +110,13 @@ private:
     int bridge_cache_ref_ = LUA_NOREF;
     int gc_fn_ref_ = LUA_NOREF;
     LValue object_index_ = LValue();
+    std::vector<LValue> rooted_envs_;
     bool opened_libs_;
     ProxyNode* proxy_head_ = nullptr;
     BridgeNode* bridge_head_ = nullptr;
     unsigned proxy_alloc_since_gc_ = 0;
 
+    void root_env_table(const LValue& env);
     void build_parking_lot();
     int build_default_env();
     void build_bridge_cache();
@@ -102,5 +124,3 @@ private:
 };
 
 }
-
-#endif

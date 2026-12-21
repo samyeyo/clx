@@ -11,6 +11,31 @@
 
 namespace clx {
 
+namespace {
+
+struct BridgeTableTrack {
+    int reg_ref;
+    LValue clx_table;
+    size_t orig_len;
+    LTable *saved_metatable;
+};
+
+struct BridgeTableRefs {
+    lua_State *L;
+    std::vector<BridgeTableTrack> tracks;
+
+    ~BridgeTableRefs() {
+        for (auto &trk : tracks) {
+            if (trk.reg_ref != LUA_NOREF) {
+                luaL_unref(L, LUA_REGISTRYINDEX, trk.reg_ref);
+                trk.reg_ref = LUA_NOREF;
+            }
+        }
+    }
+};
+
+}
+
 //------------------ create_bridge - leaves the callable closure on the Lua stack
 NativeBridge *create_bridge(LState *clx_L, lua_State *L, const LValue &callable) {
     DynamicVM *vm = DynamicVM::acquire(clx_L);
@@ -59,14 +84,17 @@ NativeBridge *create_bridge(LState *clx_L, lua_State *L, const LValue &callable)
 
 //------------------ clx_vm_native_bridge_gc - drop the bridge when Lua collects the closure
 extern "C" int clx_vm_native_bridge_gc(lua_State *L) {
-    clx::NativeBridge *nb = *static_cast<clx::NativeBridge **>(lua_touserdata(L, 1));
-    if (!nb)
-        return 0;
-    clx::LState *clx_L = static_cast<clx::LState *>(lua_touserdata(L, lua_upvalueindex(1)));
-    clx::DynamicVM *vm = clx_L ? clx::DynamicVM::find(clx_L) : nullptr;
-    if (vm)
-        vm->unlink_bridge(&nb->node);
-    delete nb;
+    try {
+        clx::NativeBridge *nb = *static_cast<clx::NativeBridge **>(lua_touserdata(L, 1));
+        if (!nb)
+            return 0;
+        clx::LState *clx_L = static_cast<clx::LState *>(lua_touserdata(L, lua_upvalueindex(1)));
+        clx::DynamicVM *vm = clx_L ? clx::DynamicVM::find(clx_L) : nullptr;
+        if (vm)
+            vm->unlink_bridge(&nb->node);
+        delete nb;
+    } catch (...) {
+    }
     return 0;
 }
 
@@ -90,6 +118,19 @@ static void write_back_table(
         lua_rawset(L, tbl_idx);
     }
 
+    {
+        const LTableShape *sh = tbl->shape;
+        const LTableProps *pv = table_props_ro(tbl);
+        if (sh && pv) {
+            for (uint32_t ii = 0; ii < sh->slot_count; ++ii) {
+                if (pv->types[ii] == Nil)
+                    continue;
+                clx_to_vm_value_(clx_L, L, table_shape_key_at(sh, ii));
+                clx_to_vm_value_(clx_L, L, prop_value(pv, ii));
+                lua_rawset(L, tbl_idx);
+            }
+        }
+    }
     if (tbl->ext && tbl->ext->hash_bitmap) {
         size_t bm_words = (tbl->ext->hash_size + 63) / 64;
         for (size_t word = 0; word < bm_words; ++word) {
@@ -122,6 +163,19 @@ static void write_back_table(
             }
         }
 
+        {
+            const LTableShape *sh = mt->shape;
+            const LTableProps *pv = table_props_ro(mt);
+            if (sh && pv) {
+                for (uint32_t ii = 0; ii < sh->slot_count; ++ii) {
+                    if (pv->types[ii] == Nil)
+                        continue;
+                    clx_to_vm_value_(clx_L, L, table_shape_key_at(sh, ii));
+                    clx_to_vm_value_(clx_L, L, prop_value(pv, ii));
+                    lua_rawset(L, mt_idx);
+                }
+            }
+        }
         if (mt->ext && mt->ext->hash_bitmap) {
             size_t bm_words = (mt->ext->hash_size + 63) / 64;
             for (size_t word = 0; word < bm_words; ++word) {
@@ -148,8 +202,8 @@ static void write_back_table(
     lua_pop(L, 1);
 }
 
-//------------------ clx_vm_native_bridge_call - Lua-visible entrypoint
-extern "C" int clx_vm_native_bridge_call(lua_State *L) {
+//------------------ clx_vm_native_bridge_call_impl - Lua-visible entrypoint body
+static int clx_vm_native_bridge_call_impl(lua_State *L) {
     NativeBridge *nb = *static_cast<NativeBridge **>(lua_touserdata(L, lua_upvalueindex(1)));
     if (!nb) {
         lua_pushnil(L);
@@ -157,94 +211,78 @@ extern "C" int clx_vm_native_bridge_call(lua_State *L) {
     }
     LState *clx_L = nb->vm->clx_L();
 
-    //------------------ lua_error() unwinds with longjmp, so the root chain is cut back to the head we entered with
-    RootRange *saved_top_root = clx_L->top_root;
-
     int nargs = lua_gettop(L);
     std::vector<LValue> cv_args(static_cast<size_t>(nargs));
+    RootRange cv_rr(clx_L, cv_args.data(), cv_args.size());
 
     //------------------ Phase 1 - save registry refs for table arguments
-    struct TableTrack {
-        int reg_ref;
-        LValue clx_table;
-        size_t orig_len;
-        LTable *saved_metatable;
-    };
-
-    std::vector<TableTrack> table_tracks;
-
-    RootRange cv_rr(clx_L, cv_args.data(), cv_args.size());
+    BridgeTableRefs table_refs{ L };
+    table_refs.tracks.reserve(static_cast<size_t>(nargs));
 
     for (int i = nargs - 1; i >= 0; --i) {
         if (lua_type(L, i + 1) == LUA_TTABLE) {
             lua_pushvalue(L, i + 1);
             int reg_ref = luaL_ref(L, LUA_REGISTRYINDEX);
             size_t orig_len = static_cast<size_t>(lua_rawlen(L, i + 1));
-            cv_args[i] = vm_to_clx_value_(clx_L, L, i + 1);
+            table_refs.tracks.push_back({ reg_ref, LValue(), orig_len, nullptr });
+            BridgeTableTrack &trk = table_refs.tracks.back();
+            cv_args[static_cast<size_t>(i)] = vm_to_clx_value_(clx_L, L, i + 1);
             LTable *initial_mt = nullptr;
-            if (cv_args[i].type == Table && cv_args[i].as_pointer()) {
-                LTable *ct = static_cast<LTable *>(cv_args[i].as_pointer());
+            if (cv_args[static_cast<size_t>(i)].type == Table && cv_args[static_cast<size_t>(i)].as_pointer()) {
+                LTable *ct = static_cast<LTable *>(cv_args[static_cast<size_t>(i)].as_pointer());
                 initial_mt = tbl_metatable(ct);
             }
-            table_tracks.push_back({ reg_ref, cv_args[i], orig_len, initial_mt });
+            trk.clx_table = cv_args[static_cast<size_t>(i)];
+            trk.saved_metatable = initial_mt;
         } else {
-            cv_args[i] = vm_to_clx_value_(clx_L, L, i + 1);
+            cv_args[static_cast<size_t>(i)] = vm_to_clx_value_(clx_L, L, i + 1);
         }
     }
 
     //------------------ report the calling chunk's position and call shape, so a dynamic chunk error reads like stock's
+    //------------------ keep ar alive through the call: bridge_site.file points at ar.short_src
     CallSite bridge_site = { "", 0, false, false };
+    lua_Debug ar{};
     {
         //------------------ level 0 is this C function (method vs plain), level 1 supplies the chunk name and line
-        lua_Debug ar0;
+        lua_Debug ar0{};
         if (lua_getstack(L, 0, &ar0) && lua_getinfo(L, "n", &ar0)) {
             bridge_site.is_method = ar0.namewhat != nullptr && std::strcmp(ar0.namewhat, "method") == 0;
             bridge_site.name_short = ar0.name != nullptr;
         }
-        lua_Debug ar;
         if (lua_getstack(L, 1, &ar) && lua_getinfo(L, "Sl", &ar)) {
             bridge_site.file = ar.short_src;
             bridge_site.line = ar.currentline;
         }
     }
 
-    try {
-        MultiValue mv
-            = call_function(clx_L, nb->clx_callable, cv_args.data(), cv_args.size(), &bridge_site);
+    MultiValue mv = call_function_rooted(clx_L, nb->clx_callable, cv_args.data(), cv_args.size(), &bridge_site);
 
-        //------------------ Phase 2 - write back modified tables
-        for (size_t t = 0; t < table_tracks.size(); ++t) {
-            auto &trk = table_tracks[t];
+    //------------------ root the return values before table write-back can allocate and collect
+    std::vector<LValue> rets(mv.count);
+    for (size_t i = 0; i < rets.size(); ++i)
+        rets[i] = mv[i];
+    RootRange rets_rr(clx_L, rets.data(), rets.size());
+
+    for (size_t t = 0; t < table_refs.tracks.size(); ++t) {
+        auto &trk = table_refs.tracks[t];
+        if (trk.clx_table.type == Table && trk.clx_table.as_pointer()) {
             LTable *tbl = static_cast<LTable *>(trk.clx_table.as_pointer());
-            if (tbl) {
-                bool mt_was_modified = (tbl_metatable(tbl) != trk.saved_metatable);
-                write_back_table(clx_L, L, tbl, trk.reg_ref, trk.orig_len, mt_was_modified);
-            }
-            luaL_unref(L, LUA_REGISTRYINDEX, trk.reg_ref);
+            bool mt_was_modified = (tbl_metatable(tbl) != trk.saved_metatable);
+            write_back_table(clx_L, L, tbl, trk.reg_ref, trk.orig_len, mt_was_modified);
         }
-
-        size_t nret = mv.count;
-        if (nret > 0) {
-            std::vector<LValue> rets(mv.count);
-            for (size_t i = 0; i < nret; ++i)
-                rets[i] = mv[i];
-            RootRange rets_rr(clx_L, rets.data(), rets.size());
-            for (size_t i = 0; i < nret; ++i)
-                clx_to_vm_value_(clx_L, L, rets[i]);
-        }
-        return static_cast<int>(nret);
-    } catch (const LRuntimeException &e) {
-
-        for (size_t t = 0; t < table_tracks.size(); ++t)
-            luaL_unref(L, LUA_REGISTRYINDEX, table_tracks[t].reg_ref);
-        LValue err = e.error_obj;
-        if (err.type != String) {
-            err = clx_L->intern_lvalue(e.what(), std::strlen(e.what()));
-        }
-        clx_to_vm_value_(clx_L, L, err);
-        clx_L->top_root = saved_top_root;
-        return lua_error(L);
+        luaL_unref(L, LUA_REGISTRYINDEX, trk.reg_ref);
+        trk.reg_ref = LUA_NOREF;
     }
+
+    for (size_t i = 0; i < rets.size(); ++i)
+        clx_to_vm_value_(clx_L, L, rets[i]);
+    return static_cast<int>(rets.size());
+}
+
+//------------------ clx_vm_native_bridge_call - Lua-visible entrypoint
+extern "C" int clx_vm_native_bridge_call(lua_State *L) {
+    return clx::vm_protect(L, [&]() -> int { return clx_vm_native_bridge_call_impl(L); });
 }
 
 }

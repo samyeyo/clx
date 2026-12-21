@@ -42,6 +42,7 @@ void clx_register_vm_proxy(LState* clx_L, LHeader* proxy, size_t bytes)
     proxy->next = clx_L->allocated_objects;
     clx_L->allocated_objects = proxy;
     clx_L->gc_recent.push(proxy);
+    clx_L->gc_birth_mark(proxy);
     clx_L->object_count++;
     clx_L->allocated_bytes += bytes;
 
@@ -71,12 +72,18 @@ static void clx_table_release_(LState* clx_L, LTable* t)
     if (vm && vm->lua_L())
         luaL_unref(vm->lua_L(), LUA_REGISTRYINDEX, t->ext->vm_origin);
     t->ext->vm_origin = -1;
+    t->flags &= static_cast<uint16_t>(~LFLAG_VM_ORIGIN);
 }
 
 namespace {
 
     std::unordered_map<LState*, DynamicVM*> g_dynamic_vms_;
 
+}
+
+//------------------ clx_vm_release_ - teardown facade for LState::~LState
+static void clx_vm_release_(LState* clx_L) {
+    DynamicVM::release(clx_L);
 }
 
 //------------------ DynamicVM::DynamicVM
@@ -104,12 +111,17 @@ DynamicVM::DynamicVM(LState* clx_L)
         build_object_index();
     } catch (...) {
         g_dynamic_vms_.erase(clx_L);
+        if (L_) {
+            lua_close(L_);
+            L_ = nullptr;
+        }
         throw;
     }
 
     clx_mark_vm_proxies_ptr = clx_mark_vm_proxies_;
     clx_free_vm_proxy_ptr = clx_free_vm_proxy_;
     clx_table_release_ptr = clx_table_release_;
+    clx_vm_release_ptr = clx_vm_release_;
 }
 
 //------------------ DynamicVM::~DynamicVM
@@ -228,12 +240,14 @@ int DynamicVM::build_default_env()
 
         //------------------ LUA_LOADED_TABLE stays the VM's own table: pushglobalfuncname walks it with lua_next
         LValue pack = get_global(clx_L_, "package");
+        RootRange pack_rr(clx_L_, &pack, 1);
         lua_pushglobaltable(L_);
         if (pack.type == Table) {
             clx_to_vm_value_(clx_L_, L_, pack);
             lua_setfield(L_, -2, "package");
         }
         LValue req = get_global(clx_L_, "require");
+        RootRange req_rr(clx_L_, &req, 1);
         if (req.type == Function) {
             lua_pushinteger(L_, vm_loaded_ref);
             clx_to_vm_value_(clx_L_, L_, req);
@@ -247,6 +261,19 @@ int DynamicVM::build_default_env()
     return ref;
 }
 
+//------------------ DynamicVM::root_env_table: keep a clx env table alive while a VM environment shim points at it
+void DynamicVM::root_env_table(const LValue& env)
+{
+    if (env.type != Table || !env.as_pointer())
+        return;
+    for (const LValue& rooted : rooted_envs_) {
+        if (rooted.type == Table && rooted.as_pointer() == env.as_pointer())
+            return;
+    }
+    rooted_envs_.push_back(env);
+    clx_L_->root_value(env);
+}
+
 //------------------ DynamicVM::build_env_table
 int DynamicVM::build_env_table(const LValue& preferred)
 {
@@ -258,6 +285,7 @@ int DynamicVM::build_env_table(const LValue& preferred)
             return luaL_ref(L_, LUA_REGISTRYINDEX);
         }
 
+        root_env_table(preferred);
         lua_newtable(L_);
         LTable* t = static_cast<LTable*>(preferred.as_pointer());
         lua_newtable(L_);
@@ -290,6 +318,19 @@ int DynamicVM::build_env_table(const LValue& preferred)
                 LValue val(t->array[i], t->array_types[i]);
                 clx_to_vm_value_(clx_L_, L_, val);
                 lua_rawseti(L_, -2, static_cast<int>(i + 1));
+            }
+        }
+        {
+            const LTableShape *sh = t->shape;
+            const LTableProps *pv = table_props_ro(t);
+            if (sh && pv) {
+                for (uint32_t ii = 0; ii < sh->slot_count; ++ii) {
+                    if (pv->types[ii] == Nil)
+                        continue;
+                    clx_to_vm_value_(clx_L_, L_, table_shape_key_at(sh, ii));
+                    clx_to_vm_value_(clx_L_, L_, prop_value(pv, ii));
+                    lua_rawset(L_, -3);
+                }
             }
         }
         if (t->ext && t->ext->hash_bitmap) {
@@ -450,22 +491,40 @@ void DynamicVM::release(LState* clx_L)
     auto it = g_dynamic_vms_.find(clx_L);
     if (it == g_dynamic_vms_.end())
         return;
+    DynamicVM* vm = it->second;
+    g_dynamic_vms_.erase(it);
 
-    if (it->second->object_index_.is_gc_obj())
-        clx_L->unroot_value(it->second->object_index_);
+    if (vm->object_index_.is_gc_obj())
+        clx_L->unroot_value(vm->object_index_);
+    for (const LValue& env : vm->rooted_envs_)
+        clx_L->unroot_value(env);
+    vm->rooted_envs_.clear();
 
     //------------------ every registry reference dies with this VM: clear each live table's origin so no later VM gets it
     for (int pass = 0; pass < 2; ++pass) {
         for (LHeader* h = (pass == 0) ? clx_L->allocated_objects : clx_L->old_objects; h; h = h->next) {
-            if (h->type == static_cast<uint8_t>(Table) && !(h->flags & LFLAG_VM_PROXY)) {
+            if (h->flags & LFLAG_VM_PROXY) {
+                if (h->type == static_cast<uint8_t>(Table)) {
+                    VMTableProxy* tp = static_cast<VMTableProxy*>(h);
+                    tp->vm = nullptr;
+                    tp->registry_ref = LUA_NOREF;
+                    tp->clx_underlying = nullptr;
+                } else if (h->type == static_cast<uint8_t>(Function)) {
+                    VMFunction* vf = static_cast<VMFunction*>(h);
+                    vf->vm = nullptr;
+                    vf->registry_ref = LUA_NOREF;
+                }
+            } else if (h->type == static_cast<uint8_t>(Table)) {
                 LTable* t = static_cast<LTable*>(h);
-                if (t->ext)
+                if (t->ext) {
                     t->ext->vm_origin = -1;
+                    t->flags &= static_cast<uint16_t>(~LFLAG_VM_ORIGIN);
+                }
             }
         }
     }
 
-    ProxyNode* n = it->second->proxy_head_;
+    ProxyNode* n = vm->proxy_head_;
     while (n) {
         ProxyNode* nx = n->next;
         n->prev = nullptr;
@@ -473,17 +532,16 @@ void DynamicVM::release(LState* clx_L)
         n->header = nullptr;
         n = nx;
     }
-    it->second->proxy_head_ = nullptr;
-    BridgeNode* b = it->second->bridge_head_;
+    vm->proxy_head_ = nullptr;
+    BridgeNode* b = vm->bridge_head_;
     while (b) {
         BridgeNode* bn = b->next;
         b->prev = nullptr;
         b->next = nullptr;
         b = bn;
     }
-    it->second->bridge_head_ = nullptr;
-    delete it->second;
-    g_dynamic_vms_.erase(it);
+    vm->bridge_head_ = nullptr;
+    delete vm;
 }
 
 //------------------ DynamicVM::find - non-lazy lookup
@@ -620,62 +678,67 @@ static int gc_option_index(const char* name, bool param)
 //------------------ clx_vm_env_collectgarbage: forwards to the VM's collectgarbage, then drives the clx collector
 extern "C" int clx_vm_env_collectgarbage(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    int nargs = lua_gettop(L);
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        int nargs = lua_gettop(L);
 
-    int gc_ref = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+        int gc_ref = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
 
-    //------------------ argument checking happens here, in the shim's own frame (see gc_option_index)
-    if (!lua_isnoneornil(L, 1)) {
-        if (lua_type(L, 1) != LUA_TSTRING)
-            return luaL_typeerror(L, 1, "string");
-        const char* name = lua_tostring(L, 1);
-        if (gc_option_index(name, false) < 0)
-            return luaL_argerror(L, 1, lua_pushfstring(L, "invalid option '%s'", name));
-        if (strcmp(name, "param") == 0) {
-            if (lua_isnoneornil(L, 2))
-                return luaL_argerror(L, 2, "string expected, got no value");
-            if (lua_type(L, 2) != LUA_TSTRING)
-                return luaL_typeerror(L, 2, "string");
-            const char* pname = lua_tostring(L, 2);
-            if (gc_option_index(pname, true) < 0)
-                return luaL_argerror(L, 2, lua_pushfstring(L, "invalid option '%s'", pname));
+        if (!lua_isnoneornil(L, 1)) {
+            if (lua_type(L, 1) != LUA_TSTRING)
+                return luaL_typeerror(L, 1, "string");
+            const char* name = lua_tostring(L, 1);
+            if (gc_option_index(name, false) < 0)
+                return luaL_argerror(L, 1, lua_pushfstring(L, "invalid option '%s'", name));
+            if (strcmp(name, "param") == 0) {
+                if (lua_isnoneornil(L, 2))
+                    return luaL_argerror(L, 2, "string expected, got no value");
+                if (lua_type(L, 2) != LUA_TSTRING)
+                    return luaL_typeerror(L, 2, "string");
+                const char* pname = lua_tostring(L, 2);
+                if (gc_option_index(pname, true) < 0)
+                    return luaL_argerror(L, 2, lua_pushfstring(L, "invalid option '%s'", pname));
+            }
         }
-    }
 
-    //------------------ copy the option first: the pcall below replaces the argument slots with results
-    std::string opt_s;
-    if (nargs >= 1 && lua_type(L, 1) == LUA_TSTRING) {
-        size_t len = 0;
-        const char* s = lua_tolstring(L, 1, &len);
-        opt_s.assign(s, len);
-    }
-    const char* opt = opt_s.empty() ? nullptr : opt_s.c_str();
-
-    //------------------ the saved reference holds the VM's own collectgarbage (luaB_collectgarbage)
-    lua_rawgeti(L, LUA_REGISTRYINDEX, gc_ref);
-    lua_insert(L, 1);
-    if (lua_pcallk(L, nargs, LUA_MULTRET, 0, 0, nullptr) != LUA_OK)
-        return lua_error(L);
-    int nres = lua_gettop(L);
-
-    if (clx_L) {
-        if (nargs == 0 || (opt && strcmp(opt, "collect") == 0)) {
-            clx_L->collect_garbage();
-        } else if (opt && strcmp(opt, "stop") == 0) {
-            clx_L->gc_running = false;
-        } else if (opt && strcmp(opt, "restart") == 0) {
-            clx_L->gc_running = true;
-        } else if (opt && strcmp(opt, "step") == 0) {
-            clx_L->gc_step();
-        } else if (opt && strcmp(opt, "incremental") == 0) {
-            clx_L->gc_mode = clx::LState::GCMode::Incremental;
-        } else if (opt && strcmp(opt, "generational") == 0) {
-            clx_L->gc_mode = clx::LState::GCMode::Generational;
+        //------------------ copy the option first: the pcall below replaces the argument slots with results
+        char opt_buf[16];
+        opt_buf[0] = '\0';
+        if (nargs >= 1 && lua_type(L, 1) == LUA_TSTRING) {
+            size_t len = 0;
+            const char* s = lua_tolstring(L, 1, &len);
+            if (s) {
+                size_t n = len < sizeof(opt_buf) - 1 ? len : sizeof(opt_buf) - 1;
+                std::memcpy(opt_buf, s, n);
+                opt_buf[n] = '\0';
+            }
         }
-    }
+        const char* opt = opt_buf[0] ? opt_buf : nullptr;
 
-    return nres;
+        lua_rawgeti(L, LUA_REGISTRYINDEX, gc_ref);
+        lua_insert(L, 1);
+        if (lua_pcallk(L, nargs, LUA_MULTRET, 0, 0, nullptr) != LUA_OK)
+            return lua_error(L);
+        int nres = lua_gettop(L);
+
+        if (clx_L) {
+            if (nargs == 0 || (opt && strcmp(opt, "collect") == 0)) {
+                clx_L->collect_garbage();
+            } else if (opt && strcmp(opt, "stop") == 0) {
+                clx_L->gc_running = false;
+            } else if (opt && strcmp(opt, "restart") == 0) {
+                clx_L->gc_running = true;
+            } else if (opt && strcmp(opt, "step") == 0) {
+                clx_L->gc_step();
+            } else if (opt && strcmp(opt, "incremental") == 0) {
+                clx_L->gc_mode = clx::LState::GCMode::Incremental;
+            } else if (opt && strcmp(opt, "generational") == 0) {
+                clx_L->gc_mode = clx::LState::GCMode::Generational;
+            }
+        }
+
+        return nres;
+    });
 }
 
 }

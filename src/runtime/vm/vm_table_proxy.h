@@ -5,8 +5,7 @@
 // │  vm_table_proxy.h · Forwarded Lua Tables    │
 // └─────────────────────────────────────────────┘
 
-#ifndef CLX_VM_TABLE_PROXY_H
-#define CLX_VM_TABLE_PROXY_H
+#pragma once
 
 #include "dynamic_vm.h"
 
@@ -28,5 +27,3 @@ struct VMTableProxy : public LHeader {
 LValue vm_to_clx_table_(LState *clx_L, lua_State *L, int idx);
 
 }
-
-#endif

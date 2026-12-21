@@ -24,7 +24,7 @@ VMFunction::VMFunction(DynamicVM *vm_, int ref)
 
 //------------------ VMFunction::~VMFunction - release the registry ref
 VMFunction::~VMFunction() {
-    if (vm && registry_ref != LUA_NOREF) {
+    if (vm && vm->lua_L() && registry_ref != LUA_NOREF) {
 
         luaL_unref(vm->lua_L(), LUA_REGISTRYINDEX, registry_ref);
         registry_ref = LUA_NOREF;
@@ -47,6 +47,7 @@ LValue VMFunction::wrap(LState *clx_L, lua_State *L, int idx) {
     VMFunction *vf = new VMFunction(vm, ref);
     clx_register_vm_proxy(clx_L, vf, sizeof(VMFunction));
     LValue result(Function, vf);
+    RootRange result_rr(clx_L, &result, 1);
     if (key)
         vm->object_index_put(key, result);
     return result;
@@ -89,11 +90,17 @@ bool vm_pcall_function_(LState *clx_L, int lua_ref, const LValue *args, size_t n
     DynamicVM *vm = DynamicVM::acquire(clx_L);
     lua_State *L = vm->lua_L();
 
+    RootRange args_rr(clx_L, const_cast<LValue *>(args), args ? nargs : 0);
     lua_rawgeti(L, LUA_REGISTRYINDEX, lua_ref);
     int base = lua_gettop(L);
 
-    for (size_t i = 0; i < nargs; ++i)
-        clx_to_vm_value_(clx_L, L, args[i]);
+    try {
+        for (size_t i = 0; i < nargs; ++i)
+            clx_to_vm_value_(clx_L, L, args[i]);
+    } catch (...) {
+        lua_settop(L, base - 1);
+        throw;
+    }
 
     //------------------ the VM unwinds with longjmp, so clx root frames opened inside the call never run their destructors
     RootRange *saved_top_root = clx_L->top_root;

@@ -28,6 +28,7 @@ MultiValue clx_string_dump_dynamic(LState *L, const LValue *args, size_t count) 
     if (count < 1 || args[0].type != Function || args[0].as_pointer() == nullptr)
         throw_runtime_error(bad_arg_msg(L, 1, "string.dump", "Lua function expected"));
     const LValue &fn = args[0];
+    RootRange fn_rr(L, const_cast<LValue *>(&fn), 1);
     DynamicVM *vm = DynamicVM::acquire(L);
     if (!vm)
         throw_runtime_error("string.dump not supported");

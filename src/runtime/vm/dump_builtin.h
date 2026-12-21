@@ -5,8 +5,7 @@
 // │  dump_builtin.h · string.dump via the VM    │
 // └─────────────────────────────────────────────┘
 
-#ifndef CLX_VM_DUMP_BUILTIN_H
-#define CLX_VM_DUMP_BUILTIN_H
+#pragma once
 
 #include <clx_runtime.h>
 
@@ -16,5 +15,3 @@ namespace clx {
 MultiValue clx_string_dump_dynamic(LState *L, const LValue *args, size_t count);
 
 }
-
-#endif

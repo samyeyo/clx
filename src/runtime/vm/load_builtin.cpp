@@ -22,6 +22,7 @@ static MultiValue pkg_searcher_luafile_vm(LState *L, const LValue *args, size_t 
     DynamicVM *vm = DynamicVM::acquire(L);
     if (!vm)
         return MultiValue(LValue(), LValue(L->intern_string("\n\tdynamic loading disabled")));
+    RootRange args_rr(L, const_cast<LValue *>(args), args ? count : 0);
     if (count < 1 || args[0].type != String)
         return MultiValue(LValue(), LValue());
 
@@ -54,28 +55,10 @@ static MultiValue pkg_searcher_luafile_vm(LState *L, const LValue *args, size_t 
         throw LRuntimeException(LValue(L->intern_string(msg.data(), msg.size())));
     }
     //------------------ stock's loader searcher returns the resolved file name as the loader's extra value
-    return MultiValue(VMFunction::from_ref(L, ref), LValue(L->intern_string(filename.data(), filename.size())));
-}
-
-//------------------ pkg_searcher_c: searchers[3] lists the tried cpath files, then reports that C modules link statically
-static MultiValue pkg_searcher_c(LState *L, const LValue *args, size_t count) {
-    if (count < 1 || args[0].type != String)
-        return MultiValue(LValue(), LValue());
-    if (!L->package_table)
-        return MultiValue(LValue(), LValue(L->intern_string("\n\t'package' library is not open")));
-    LValue cpath = L->package_table->gettable(LValue(L->intern_string("cpath", 5)));
-    if (cpath.type != String)
-        return MultiValue(LValue(), LValue(L->intern_string("\n\tpackage.cpath is not a string")));
-#if defined(_WIN32)
-    const char dirsep_str[2] = { '\\', '\0' };
-#else
-    const char dirsep_str[2] = { '/', '\0' };
-#endif
-    std::string tried;
-    package_searchpath(L, args[0].as_string(), args[0].string_len(), cpath.as_string(), cpath.string_len(), ".", 1,
-        dirsep_str, 1, &tried);
-    tried += "\n\tno C loader (C modules must be linked statically at compile time; see --modules)";
-    return MultiValue(LValue(), LValue(L->intern_string(tried.data(), tried.size())));
+    LValue loader = VMFunction::from_ref(L, ref);
+    RootRange loader_rr(L, &loader, 1);
+    LValue filename_val(L->intern_string(filename.data(), filename.size()));
+    return MultiValue(loader, filename_val);
 }
 
 //------------------ check_load_mode: stock's luaL_argcheck(strspn(mode, "bt") == strlen(mode), "invalid mode")
@@ -92,7 +75,9 @@ static MultiValue clx_load(LState *L, const LValue *args, size_t count) {
     if (!vm) {
         return MultiValue(LValue(false), LValue(L->intern_string("dynamic loading disabled")));
     }
+    RootRange args_rr(L, const_cast<LValue *>(args), args ? count : 0);
     LValue sv;
+    RootRange sv_rr(L, &sv, 1);
     std::string reader_src;
     const char *src = nullptr;
     size_t len = 0;
@@ -168,6 +153,7 @@ static MultiValue clx_loadfile(LState *L, const LValue *args, size_t count) {
     if (!vm) {
         return MultiValue(LValue(false), LValue(L->intern_string("dynamic loading disabled")));
     }
+    RootRange args_rr(L, const_cast<LValue *>(args), args ? count : 0);
     const char *path = nullptr;
     const char *mode = "bt";
     int env_ref = vm->default_env_registry_ref();
@@ -207,6 +193,7 @@ static MultiValue clx_dofile(LState *L, const LValue *args, size_t count) {
         return MultiValue(LValue(false), loaded.count > 1 ? loaded[1] : LValue());
 
     LValue func = loaded[0];
+    RootRange func_rr(L, &func, 1);
     static constexpr CallSite builtin_site = { __FILE__, __LINE__, false, false };
     return call_function_rooted(L, func, nullptr, 0, &builtin_site);
 }
@@ -222,6 +209,8 @@ static bool vm_debug_upvalue(clx::LState *L, clx::LHeader *fn, int64_t n, clx::L
     DynamicVM *vm = DynamicVM::acquire(L);
     if (!vm || n < 1)
         return false;
+    RootRange value_rr(L, &value, 1);
+    RootRange name_rr(L, &name, 1);
     lua_State *vL = vm->lua_L();
     lua_rawgeti(vL, LUA_REGISTRYINDEX, vf->registry_ref);
     const char *nm = lua_getupvalue(vL, -1, static_cast<int>(n));
@@ -260,6 +249,7 @@ static bool vm_debug_getinfo(clx::LState *L, const clx::LValue &fn, const char *
         return false;
 
     LValue tbl = L->create_table(0, 12);
+    RootRange tbl_rr(L, &tbl, 1);
     LTable *t = static_cast<LTable *>(tbl.as_pointer());
     auto set_str = [&](const char *key, const char *value) {
         if (value)
@@ -284,7 +274,7 @@ static bool vm_debug_getinfo(clx::LState *L, const clx::LValue &fn, const char *
     return true;
 }
 
-//------------------ register_load_builtins - called from openlibs.cpp
+//------------------ register_load_builtins - called from the generated main of --dynamic builds
 extern "C" void clx_register_load_builtins(clx::LState *L) {
     using namespace clx;
     LTable *pkg_tbl = L->package_table;
@@ -308,7 +298,6 @@ extern "C" void clx_register_load_builtins(clx::LState *L) {
         if (searchers.type == Table) {
             LTable *searchers_tbl = static_cast<LTable *>(searchers.as_pointer());
             searchers_tbl->settable(LValue(static_cast<int64_t>(2)), L->create_closure(pkg_searcher_luafile_vm));
-            searchers_tbl->settable(LValue(static_cast<int64_t>(3)), L->create_closure(pkg_searcher_c));
         }
     }
 }

@@ -44,6 +44,14 @@ struct ConvertCache {
 };
 
 thread_local ConvertCache s_convert_cache;
+
+struct ConvertCacheDepthGuard {
+    ConvertCacheDepthGuard() { ++s_convert_cache.depth; }
+    ~ConvertCacheDepthGuard() {
+        if (--s_convert_cache.depth == 0)
+            s_convert_cache.map.clear();
+    }
+};
 }
 
 namespace clx {
@@ -134,6 +142,19 @@ void clx_vm_sync_table_out_(LState* clx_L, lua_State* L, LTable* tbl, int reg_re
         lua_rawset(L, tbl_idx);
     }
 
+    {
+        const LTableShape *sh = tbl->shape;
+        const LTableProps *pv = table_props_ro(tbl);
+        if (sh && pv) {
+            for (uint32_t ii = 0; ii < sh->slot_count; ++ii) {
+                if (pv->types[ii] == Nil)
+                    continue;
+                clx_to_vm_value_(clx_L, L, table_shape_key_at(sh, ii));
+                clx_to_vm_value_(clx_L, L, prop_value(pv, ii));
+                lua_rawset(L, tbl_idx);
+            }
+        }
+    }
     if (tbl->ext && tbl->ext->hash_size > 0) {
         for (size_t i = 0; i < tbl->ext->hash_size; ++i) {
             if (tbl->ext->entries[i].ktype == Nil || tbl->ext->entries[i].vtype == Nil)
@@ -346,15 +367,13 @@ LValue vm_to_clx_value_(LState* clx_L, lua_State* L, int idx)
 
         if (s_convert_cache.depth == 0)
             s_convert_cache.map.clear();
-        s_convert_cache.depth++;
+        ConvertCacheDepthGuard depth_guard;
 
         const void* tbl_key = lua_topointer(L, idx);
         if (tbl_key) {
             auto it = s_convert_cache.map.find(tbl_key);
-            if (it != s_convert_cache.map.end()) {
-                s_convert_cache.depth--;
+            if (it != s_convert_cache.map.end())
                 return it->second;
-            }
         }
 
         lua_pushvalue(L, idx);
@@ -367,7 +386,6 @@ LValue vm_to_clx_value_(LState* clx_L, lua_State* L, int idx)
                 if (existing.type == Table && existing.as_pointer()) {
                     s_convert_cache.map[tbl_key] = existing;
                     lua_pop(L, 1);
-                    s_convert_cache.depth--;
                     return existing;
                 }
             }
@@ -386,6 +404,7 @@ LValue vm_to_clx_value_(LState* clx_L, lua_State* L, int idx)
             const size_t hb_ext = table_heap_bytes(tbl);
             lua_pushvalue(L, abs_idx);
             tbl_ensure_ext(tbl)->vm_origin = luaL_ref(L, LUA_REGISTRYINDEX);
+            tbl->flags |= LFLAG_VM_ORIGIN;
             clx_L->account_delta(hb_ext, table_heap_bytes(tbl));
         }
         if (tbl_key) {
@@ -395,6 +414,7 @@ LValue vm_to_clx_value_(LState* clx_L, lua_State* L, int idx)
 
         if (lua_getmetatable(L, abs_idx)) {
             LValue meta_copy = vm_to_clx_value_(clx_L, L, -1);
+            clx::RootRange meta_rr(clx_L, &meta_copy, 1);
             lua_pop(L, 1);
             if (meta_copy.type == Table) {
                 LTable* meta_tbl = static_cast<LTable*>(meta_copy.as_pointer());
@@ -443,10 +463,6 @@ LValue vm_to_clx_value_(LState* clx_L, lua_State* L, int idx)
         //------------------ filling the copy goes through settable, so the write mark is dropped
         if (tbl->ext)
             tbl->ext->vm_dirty = 0;
-
-        s_convert_cache.depth--;
-        if (s_convert_cache.depth == 0)
-            s_convert_cache.map.clear();
 
         return t;
     }
@@ -544,22 +560,24 @@ LValue clx_vm_capture_error_(LState* clx_L, lua_State* L)
 //------------------ clx_vm_require: the VM's own package.loaded answers first, everything else falls through to clx
 extern "C" int clx_vm_require(lua_State* L)
 {
-    int vm_loaded_ref = static_cast<int>(lua_tointeger(L, lua_upvalueindex(1)));
-    if (lua_type(L, 1) == LUA_TSTRING) {
-        lua_rawgeti(L, LUA_REGISTRYINDEX, vm_loaded_ref);
-        lua_pushvalue(L, 1);
-        lua_rawget(L, -2);
-        if (!lua_isnil(L, -1)) {
-            lua_remove(L, -2);
-            return 1;
+    return clx::vm_protect(L, [&]() -> int {
+        int vm_loaded_ref = static_cast<int>(lua_tointeger(L, lua_upvalueindex(1)));
+        if (lua_type(L, 1) == LUA_TSTRING) {
+            lua_rawgeti(L, LUA_REGISTRYINDEX, vm_loaded_ref);
+            lua_pushvalue(L, 1);
+            lua_rawget(L, -2);
+            if (!lua_isnil(L, -1)) {
+                lua_remove(L, -2);
+                return 1;
+            }
+            lua_pop(L, 2);
         }
-        lua_pop(L, 2);
-    }
-    lua_pushvalue(L, lua_upvalueindex(2));
-    lua_insert(L, 1);
-    int nargs = lua_gettop(L) - 1;
-    lua_call(L, nargs, LUA_MULTRET);
-    return lua_gettop(L);
+        lua_pushvalue(L, lua_upvalueindex(2));
+        lua_insert(L, 1);
+        int nargs = lua_gettop(L) - 1;
+        lua_call(L, nargs, LUA_MULTRET);
+        return lua_gettop(L);
+    });
 }
 
 //------------------ clx_vm_install_traceback_
@@ -575,214 +593,247 @@ extern "C" {
 
 int clx_vm_env_index(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    clx::LTable* tbl = static_cast<clx::LTable*>(lua_touserdata(L, lua_upvalueindex(2)));
-    if (!clx_L || !tbl) {
-        lua_pushnil(L);
-        return 1;
-    }
-    clx::LValue key = vm_to_clx_value_(clx_L, L, 2);
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        clx::LTable* tbl = static_cast<clx::LTable*>(lua_touserdata(L, lua_upvalueindex(2)));
+        if (!clx_L || !tbl) {
+            lua_pushnil(L);
+            return 1;
+        }
+        clx::LValue key = vm_to_clx_value_(clx_L, L, 2);
+        clx::RootRange key_rr(clx_L, &key, 1);
 
-    clx::LValue val = tbl->get_value(clx_L, key);
-    clx_to_vm_value_(clx_L, L, val);
-    return 1;
+        clx::LValue val = tbl->get_value(clx_L, key);
+        clx::RootRange val_rr(clx_L, &val, 1);
+        clx_to_vm_value_(clx_L, L, val);
+        return 1;
+    });
 }
 
 extern "C" int clx_vm_env_newindex(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    clx::LTable* tbl = static_cast<clx::LTable*>(lua_touserdata(L, lua_upvalueindex(2)));
-    if (!clx_L || !tbl)
-        return 0;
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        clx::LTable* tbl = static_cast<clx::LTable*>(lua_touserdata(L, lua_upvalueindex(2)));
+        if (!clx_L || !tbl)
+            return 0;
 
-    //------------------ the default environment keeps every chunk-written global in clx, none in the VM table
-    if (lua_tointeger(L, lua_upvalueindex(4)) == 1) {
-        if (!lua_isnoneornil(L, lua_upvalueindex(5))) {
-            lua_pushvalue(L, lua_upvalueindex(5));
-            lua_pushvalue(L, 2);
-            lua_pushboolean(L, 1);
-            lua_rawset(L, -3);
-            lua_pop(L, 1);
+        if (lua_tointeger(L, lua_upvalueindex(4)) == 1) {
+            if (!lua_isnoneornil(L, lua_upvalueindex(5))) {
+                lua_pushvalue(L, lua_upvalueindex(5));
+                lua_pushvalue(L, 2);
+                lua_pushboolean(L, 1);
+                lua_rawset(L, -3);
+                lua_pop(L, 1);
+            }
         }
-    }
 
-    clx::LValue kv[2];
-    clx::RootRange kv_rr(clx_L, kv, 2);
-    kv[0] = vm_to_clx_value_(clx_L, L, 2);
-    kv[1] = vm_to_clx_value_(clx_L, L, 3);
-    tbl->settable(kv[0], kv[1]);
-    return 0;
+        clx::LValue kv[2];
+        clx::RootRange kv_rr(clx_L, kv, 2);
+        kv[0] = vm_to_clx_value_(clx_L, L, 2);
+        kv[1] = vm_to_clx_value_(clx_L, L, 3);
+        tbl->settable(kv[0], kv[1]);
+        return 0;
+    });
 }
 
 extern "C" int clx_vm_env_pairs(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    clx::LTable* tbl = static_cast<clx::LTable*>(lua_touserdata(L, lua_upvalueindex(2)));
-    if (!clx_L || !tbl) {
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        clx::LTable* tbl = static_cast<clx::LTable*>(lua_touserdata(L, lua_upvalueindex(2)));
+        if (!clx_L || !tbl) {
 
-        lua_pushnil(L);
-        lua_pushnil(L);
+            lua_pushnil(L);
+            lua_pushnil(L);
+            lua_pushnil(L);
+            return 3;
+        }
+
+        lua_pushlightuserdata(L, static_cast<void*>(clx_L));
+        lua_pushlightuserdata(L, static_cast<void*>(tbl));
+        lua_pushcclosure(L, clx_vm_env_pairs_iter, 2);
+
+        lua_pushvalue(L, 1);
         lua_pushnil(L);
         return 3;
-    }
-
-    lua_pushlightuserdata(L, static_cast<void*>(clx_L));
-    lua_pushlightuserdata(L, static_cast<void*>(tbl));
-    lua_pushcclosure(L, clx_vm_env_pairs_iter, 2);
-
-    //------------------ the environment is the iterator's state, so each step prefers the value the VM table holds
-    lua_pushvalue(L, 1);
-    lua_pushnil(L);
-    return 3;
+    });
 }
 
 extern "C" int clx_vm_env_pairs_iter(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    clx::LTable* tbl = static_cast<clx::LTable*>(lua_touserdata(L, lua_upvalueindex(2)));
-    if (!clx_L || !tbl)
-        return 0;
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        clx::LTable* tbl = static_cast<clx::LTable*>(lua_touserdata(L, lua_upvalueindex(2)));
+        if (!clx_L || !tbl)
+            return 0;
 
-    //------------------ walk the whole clx table (array and hash) the way stock pairs does
-    clx::LValue t(clx::Table, tbl);
-    clx::LValue k = clx::vm_to_clx_value_(clx_L, L, 2);
-    clx::MultiValue res = clx::next(clx_L, t, k);
-    if (res.count == 0 || res[0].type == clx::Nil)
-        return 0;
-    clx_to_vm_value_(clx_L, L, res[0]);
-    //------------------ a name the VM table itself holds is handed back as the VM holds it
-    if (lua_type(L, 1) == LUA_TTABLE) {
-        lua_pushvalue(L, 1);
-        lua_pushvalue(L, -2);
-        lua_rawget(L, -2);
-        if (!lua_isnil(L, -1)) {
-            lua_remove(L, -2);
-            return 2;
+        clx::LValue t(clx::Table, tbl);
+        clx::RootRange t_rr(clx_L, &t, 1);
+        clx::LValue k = clx::vm_to_clx_value_(clx_L, L, 2);
+        clx::RootRange k_rr(clx_L, &k, 1);
+        clx::MultiValue res = clx::next(clx_L, t, k);
+        if (res.count == 0 || res[0].type == clx::Nil)
+            return 0;
+        clx::LValue out[2] = { res[0], res.count > 1 ? res[1] : clx::LValue() };
+        clx::RootRange out_rr(clx_L, out, 2);
+        clx_to_vm_value_(clx_L, L, out[0]);
+        if (lua_type(L, 1) == LUA_TTABLE) {
+            lua_pushvalue(L, 1);
+            lua_pushvalue(L, -2);
+            lua_rawget(L, -2);
+            if (!lua_isnil(L, -1)) {
+                lua_remove(L, -2);
+                return 2;
+            }
+            lua_pop(L, 2);
         }
-        lua_pop(L, 2);
-    }
-    clx_to_vm_value_(clx_L, L, res[1]);
-    return 2;
+        clx_to_vm_value_(clx_L, L, out[1]);
+        return 2;
+    });
 }
 
 //------------------ clx_userdata __index
 extern "C" int clx_vm_userdata_index(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    void* ud_raw = lua_touserdata(L, 1);
-    if (!clx_L || !ud_raw) {
-        lua_pushnil(L);
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        void* ud_raw = lua_touserdata(L, 1);
+        if (!clx_L || !ud_raw) {
+            lua_pushnil(L);
+            return 1;
+        }
+        clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
+        if (!h || h->type != static_cast<uint8_t>(clx::UserData)) {
+            lua_pushnil(L);
+            return 1;
+        }
+        clx::LUserdata* ud = static_cast<clx::LUserdata*>(h);
+        if (!ud->metatable) {
+            lua_pushnil(L);
+            return 1;
+        }
+        clx::LValue key = clx::vm_to_clx_value_(clx_L, L, 2);
+        clx::RootRange key_rr(clx_L, &key, 1);
+        clx::LValue val = ud->metatable->gettable(key);
+        clx::RootRange val_rr(clx_L, &val, 1);
+        clx::clx_to_vm_value_(clx_L, L, val);
         return 1;
-    }
-    clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
-    if (!h || h->type != static_cast<uint8_t>(clx::UserData)) {
-        lua_pushnil(L);
-        return 1;
-    }
-    clx::LUserdata* ud = static_cast<clx::LUserdata*>(h);
-    if (!ud->metatable) {
-        lua_pushnil(L);
-        return 1;
-    }
-    clx::LValue key = clx::vm_to_clx_value_(clx_L, L, 2);
-    clx::LValue val = ud->metatable->gettable(key);
-    clx::clx_to_vm_value_(clx_L, L, val);
-    return 1;
+    });
 }
 
 //------------------ clx_proxy metamethods
 extern "C" int clx_vm_proxy_index(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    void* ud_raw = lua_touserdata(L, 1);
-    if (!clx_L || !ud_raw) {
-        lua_pushnil(L);
-        return 1;
-    }
-    clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
-    if (!h || h->type != static_cast<uint8_t>(clx::Table)) {
-        lua_pushnil(L);
-        return 1;
-    }
-    clx::LTable* tbl = static_cast<clx::LTable*>(h);
-    clx::LValue key = clx::vm_to_clx_value_(clx_L, L, 2);
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        void* ud_raw = lua_touserdata(L, 1);
+        if (!clx_L || !ud_raw) {
+            lua_pushnil(L);
+            return 1;
+        }
+        clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
+        if (!h || h->type != static_cast<uint8_t>(clx::Table)) {
+            lua_pushnil(L);
+            return 1;
+        }
+        clx::LTable* tbl = static_cast<clx::LTable*>(h);
+        clx::LValue self(clx::Table, tbl);
+        clx::RootRange tbl_rr(clx_L, &self, 1);
+        clx::LValue key = clx::vm_to_clx_value_(clx_L, L, 2);
+        clx::RootRange key_rr(clx_L, &key, 1);
 
-    clx::LValue val = tbl->get_value(clx_L, key);
-    if (val.type == clx::Nil) {
-        if (clx::LTable* mt = tbl_metatable(tbl))
-            val = mt->gettable(key);
-    }
-    clx::clx_to_vm_value_(clx_L, L, val);
-    return 1;
+        clx::LValue val = tbl->get_value(clx_L, key);
+        clx::RootRange val_rr(clx_L, &val, 1);
+        if (val.type == clx::Nil) {
+            if (clx::LTable* mt = tbl_metatable(tbl))
+                val = mt->gettable(key);
+        }
+        clx::clx_to_vm_value_(clx_L, L, val);
+        return 1;
+    });
 }
 
 extern "C" int clx_vm_proxy_newindex(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    void* ud_raw = lua_touserdata(L, 1);
-    if (!clx_L || !ud_raw)
-        return 0;
-    clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
-    if (!h || h->type != static_cast<uint8_t>(clx::Table))
-        return 0;
-    clx::LTable* tbl = static_cast<clx::LTable*>(h);
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        void* ud_raw = lua_touserdata(L, 1);
+        if (!clx_L || !ud_raw)
+            return 0;
+        clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
+        if (!h || h->type != static_cast<uint8_t>(clx::Table))
+            return 0;
+        clx::LTable* tbl = static_cast<clx::LTable*>(h);
 
-    clx::LValue kv[2];
-    clx::RootRange kv_rr(clx_L, kv, 2);
-    kv[0] = clx::vm_to_clx_value_(clx_L, L, 2);
-    kv[1] = clx::vm_to_clx_value_(clx_L, L, 3);
-    tbl->settable(kv[0], kv[1]);
-    return 0;
+        clx::LValue kv[2];
+        clx::RootRange kv_rr(clx_L, kv, 2);
+        kv[0] = clx::vm_to_clx_value_(clx_L, L, 2);
+        kv[1] = clx::vm_to_clx_value_(clx_L, L, 3);
+        tbl->settable(kv[0], kv[1]);
+        return 0;
+    });
 }
 
 extern "C" int clx_vm_proxy_len(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    void* ud_raw = lua_touserdata(L, 1);
-    if (!clx_L || !ud_raw) {
-        lua_pushinteger(L, 0);
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        void* ud_raw = lua_touserdata(L, 1);
+        if (!clx_L || !ud_raw) {
+            lua_pushinteger(L, 0);
+            return 1;
+        }
+        clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
+        if (!h || h->type != static_cast<uint8_t>(clx::Table)) {
+            lua_pushinteger(L, 0);
+            return 1;
+        }
+        clx::LValue t(clx::Table, static_cast<clx::LTable*>(h));
+        clx::RootRange t_rr(clx_L, &t, 1);
+        lua_pushinteger(L, static_cast<lua_Integer>(clx::rawlen(t)));
         return 1;
-    }
-    clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
-    if (!h || h->type != static_cast<uint8_t>(clx::Table)) {
-        lua_pushinteger(L, 0);
-        return 1;
-    }
-    clx::LValue t(clx::Table, static_cast<clx::LTable*>(h));
-    lua_pushinteger(L, static_cast<lua_Integer>(clx::rawlen(t)));
-    return 1;
+    });
 }
 
 extern "C" int clx_vm_proxy_pairs_iter(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    void* ud_raw = lua_touserdata(L, 1);
-    if (!clx_L || !ud_raw)
-        return 0;
-    clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
-    if (!h || h->type != static_cast<uint8_t>(clx::Table))
-        return 0;
-    clx::LTable* tbl = static_cast<clx::LTable*>(h);
-    clx::LValue t(clx::Table, tbl);
-    clx::LValue k = clx::vm_to_clx_value_(clx_L, L, 2);
-    clx::MultiValue res = clx::next(clx_L, t, k);
-    if (res.count == 0 || res[0].type == clx::Nil)
-        return 0;
-    clx::clx_to_vm_value_(clx_L, L, res[0]);
-    clx::clx_to_vm_value_(clx_L, L, res[1]);
-    return 2;
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        void* ud_raw = lua_touserdata(L, 1);
+        if (!clx_L || !ud_raw)
+            return 0;
+        clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
+        if (!h || h->type != static_cast<uint8_t>(clx::Table))
+            return 0;
+        clx::LTable* tbl = static_cast<clx::LTable*>(h);
+        clx::LValue t(clx::Table, tbl);
+        clx::RootRange t_rr(clx_L, &t, 1);
+        clx::LValue k = clx::vm_to_clx_value_(clx_L, L, 2);
+        clx::RootRange k_rr(clx_L, &k, 1);
+        clx::MultiValue res = clx::next(clx_L, t, k);
+        if (res.count == 0 || res[0].type == clx::Nil)
+            return 0;
+        clx::LValue out[2] = { res[0], res.count > 1 ? res[1] : clx::LValue() };
+        clx::RootRange out_rr(clx_L, out, 2);
+        clx::clx_to_vm_value_(clx_L, L, out[0]);
+        clx::clx_to_vm_value_(clx_L, L, out[1]);
+        return 2;
+    });
 }
 
 extern "C" int clx_vm_proxy_pairs(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    if (!clx_L)
-        return 0;
-    lua_pushlightuserdata(L, static_cast<void*>(clx_L));
-    lua_pushcclosure(L, clx_vm_proxy_pairs_iter, 1);
-    lua_pushvalue(L, 1);
-    lua_pushnil(L);
-    return 3;
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        if (!clx_L)
+            return 0;
+        lua_pushlightuserdata(L, static_cast<void*>(clx_L));
+        lua_pushcclosure(L, clx_vm_proxy_pairs_iter, 1);
+        lua_pushvalue(L, 1);
+        lua_pushnil(L);
+        return 3;
+    });
 }
 
 //------------------ clx_vm_proxy_table_of - the clx LTable behind a clx_proxy userdata, or null
@@ -800,63 +851,79 @@ static clx::LTable* clx_vm_proxy_table_of(lua_State* L, int idx)
 //------------------ clx_vm_type - type() that reports a clx proxy as the value it stands for
 extern "C" int clx_vm_type(lua_State* L)
 {
-    int t = lua_type(L, 1);
-    if (t == LUA_TNONE)
-        luaL_argerror(L, 1, "value expected");
-    if (t == LUA_TUSERDATA) {
-        if (luaL_testudata(L, 1, "clx_proxy")) {
-            lua_pushstring(L, "table");
-            return 1;
+    return clx::vm_protect(L, [&]() -> int {
+        int t = lua_type(L, 1);
+        if (t == LUA_TNONE)
+            luaL_argerror(L, 1, "value expected");
+        if (t == LUA_TUSERDATA) {
+            if (luaL_testudata(L, 1, "clx_proxy")) {
+                lua_pushstring(L, "table");
+                return 1;
+            }
+            if (luaL_testudata(L, 1, "clx_thread")) {
+                lua_pushstring(L, "thread");
+                return 1;
+            }
         }
-        if (luaL_testudata(L, 1, "clx_thread")) {
-            lua_pushstring(L, "thread");
-            return 1;
-        }
-    }
-    lua_pushstring(L, lua_typename(L, t));
-    return 1;
+        lua_pushstring(L, lua_typename(L, t));
+        return 1;
+    });
 }
 
 //------------------ clx_vm_rawget - rawget accepting a real table or a clx_proxy
 extern "C" int clx_vm_rawget(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    if (clx::LTable* tbl = clx_vm_proxy_table_of(L, 1)) {
-        if (lua_type(L, 2) == LUA_TNIL)
-            luaL_argerror(L, 2, "table index is nil");
-        clx::LValue key = clx::vm_to_clx_value_(clx_L, L, 2);
-        clx::LValue val = tbl->gettable(key);
-        clx::clx_to_vm_value_(clx_L, L, val);
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        if (clx::LTable* tbl = clx_vm_proxy_table_of(L, 1)) {
+            if (lua_type(L, 2) == LUA_TNIL)
+                luaL_argerror(L, 2, "table index is nil");
+            clx::LValue key = clx::vm_to_clx_value_(clx_L, L, 2);
+            clx::RootRange key_rr(clx_L, &key, 1);
+            clx::LValue val = tbl->gettable(key);
+            clx::RootRange val_rr(clx_L, &val, 1);
+            clx::clx_to_vm_value_(clx_L, L, val);
+            return 1;
+        }
+        luaL_checktype(L, 1, LUA_TTABLE);
+        lua_settop(L, 2);
+        lua_rawget(L, 1);
         return 1;
-    }
-    luaL_checktype(L, 1, LUA_TTABLE);
-    lua_settop(L, 2);
-    lua_rawget(L, 1);
-    return 1;
+    });
 }
 
 //------------------ clx_vm_rawset - rawset accepting a real table or a clx_proxy
 extern "C" int clx_vm_rawset(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    if (clx::LTable* tbl = clx_vm_proxy_table_of(L, 1)) {
-        clx::LValue kv[2];
-        clx::RootRange kv_rr(clx_L, kv, 2);
-        kv[0] = clx::vm_to_clx_value_(clx_L, L, 2);
-        kv[1] = clx::vm_to_clx_value_(clx_L, L, 3);
-        if (kv[0].type == clx::Nil)
-            luaL_argerror(L, 2, "table index is nil");
-        if (kv[0].type == clx::Double && kv[0].val.payload.f64 != kv[0].val.payload.f64)
-            luaL_argerror(L, 2, "table index is NaN");
-        tbl->settable(kv[0], kv[1]);
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        if (clx::LTable* tbl = clx_vm_proxy_table_of(L, 1)) {
+            int key_err = 0;
+            {
+                clx::LValue kv[2];
+                clx::RootRange kv_rr(clx_L, kv, 2);
+                kv[0] = clx::vm_to_clx_value_(clx_L, L, 2);
+                kv[1] = clx::vm_to_clx_value_(clx_L, L, 3);
+                if (kv[0].type == clx::Nil) {
+                    key_err = 1;
+                } else if (kv[0].type == clx::Double && kv[0].val.payload.f64 != kv[0].val.payload.f64) {
+                    key_err = 2;
+                } else {
+                    tbl->settable(kv[0], kv[1]);
+                    lua_pushvalue(L, 1);
+                    return 1;
+                }
+            }
+            if (key_err == 1)
+                return luaL_argerror(L, 2, "table index is nil");
+            return luaL_argerror(L, 2, "table index is NaN");
+        }
+        luaL_checktype(L, 1, LUA_TTABLE);
+        lua_settop(L, 3);
+        lua_rawset(L, 1);
         lua_pushvalue(L, 1);
         return 1;
-    }
-    luaL_checktype(L, 1, LUA_TTABLE);
-    lua_settop(L, 3);
-    lua_rawset(L, 1);
-    lua_pushvalue(L, 1);
-    return 1;
+    });
 }
 
 //------------------ env_clx_table_of: the clx table behind a chunk environment written by clx, else null
@@ -879,178 +946,167 @@ static clx::LTable* env_clx_table_of(lua_State* L, int idx)
 //------------------ clx_vm_next - next accepting a real table or a clx_proxy
 extern "C" int clx_vm_next(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    clx::LTable* tbl = clx_vm_proxy_table_of(L, 1);
-    bool env = false;
-    if (!tbl) {
-        tbl = env_clx_table_of(L, 1);
-        env = (tbl != nullptr);
-    }
-    if (tbl) {
-        clx::LValue k;
-        if (lua_gettop(L) >= 2 && lua_type(L, 2) != LUA_TNIL)
-            k = clx::vm_to_clx_value_(clx_L, L, 2);
-        clx::LValue t(clx::Table, tbl);
-        clx::MultiValue res = clx::next(clx_L, t, k);
-        if (res.count == 0 || res[0].type == clx::Nil) {
-            lua_pushnil(L);
-            return 1;
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        clx::LTable* tbl = clx_vm_proxy_table_of(L, 1);
+        bool env = false;
+        if (!tbl) {
+            tbl = env_clx_table_of(L, 1);
+            env = (tbl != nullptr);
         }
-        clx::clx_to_vm_value_(clx_L, L, res[0]);
-        //------------------ a name the environment's own table holds keeps the value a read of that name yields
-        if (env) {
-            lua_pushvalue(L, 1);
-            lua_pushvalue(L, -2);
-            lua_rawget(L, -2);
-            if (!lua_isnil(L, -1)) {
-                lua_remove(L, -2);
-                return 2;
+        if (tbl) {
+            clx::LValue t(clx::Table, tbl);
+            clx::RootRange t_rr(clx_L, &t, 1);
+            clx::LValue k;
+            clx::RootRange k_rr(clx_L, &k, 1);
+            if (lua_gettop(L) >= 2 && lua_type(L, 2) != LUA_TNIL)
+                k = clx::vm_to_clx_value_(clx_L, L, 2);
+            clx::MultiValue res = clx::next(clx_L, t, k);
+            if (res.count == 0 || res[0].type == clx::Nil) {
+                lua_pushnil(L);
+                return 1;
             }
-            lua_pop(L, 2);
+            clx::LValue out[2] = { res[0], res.count > 1 ? res[1] : clx::LValue() };
+            clx::RootRange out_rr(clx_L, out, 2);
+            clx::clx_to_vm_value_(clx_L, L, out[0]);
+            if (env) {
+                lua_pushvalue(L, 1);
+                lua_pushvalue(L, -2);
+                lua_rawget(L, -2);
+                if (!lua_isnil(L, -1)) {
+                    lua_remove(L, -2);
+                    return 2;
+                }
+                lua_pop(L, 2);
+            }
+            clx::clx_to_vm_value_(clx_L, L, out[1]);
+            return 2;
         }
-        clx::clx_to_vm_value_(clx_L, L, res[1]);
-        return 2;
-    }
-    luaL_checktype(L, 1, LUA_TTABLE);
-    lua_settop(L, 2);
-    if (lua_next(L, 1))
-        return 2;
-    lua_pushnil(L);
-    return 1;
+        luaL_checktype(L, 1, LUA_TTABLE);
+        lua_settop(L, 2);
+        if (lua_next(L, 1))
+            return 2;
+        lua_pushnil(L);
+        return 1;
+    });
 }
 
 //------------------ clx_vm_rawlen - rawlen accepting a real table, a string or a clx_proxy
 extern "C" int clx_vm_rawlen(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    if (clx::LTable* tbl = clx_vm_proxy_table_of(L, 1)) {
-        lua_pushinteger(L, static_cast<lua_Integer>(clx::rawlen(clx::LValue(clx::Table, tbl))));
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        if (clx::LTable* tbl = clx_vm_proxy_table_of(L, 1)) {
+            clx::LValue t(clx::Table, tbl);
+            clx::RootRange t_rr(clx_L, &t, 1);
+            lua_pushinteger(L, static_cast<lua_Integer>(clx::rawlen(t)));
+            return 1;
+        }
+        int t = lua_type(L, 1);
+        if (t != LUA_TTABLE && t != LUA_TSTRING)
+            luaL_argerror(L, 1, "table or string expected");
+        lua_pushinteger(L, static_cast<lua_Integer>(lua_rawlen(L, 1)));
         return 1;
-    }
-    int t = lua_type(L, 1);
-    if (t != LUA_TTABLE && t != LUA_TSTRING)
-        luaL_argerror(L, 1, "table or string expected");
-    lua_pushinteger(L, static_cast<lua_Integer>(lua_rawlen(L, 1)));
-    return 1;
+    });
 }
 
 //------------------ clx_vm_proxy_call - Lua __call metamethod
 extern "C" int clx_vm_proxy_call(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    void* ud_raw = lua_touserdata(L, 1);
-    if (!clx_L || !ud_raw)
-        return 0;
-    clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
-    if (!h || h->type != static_cast<uint8_t>(clx::Table))
-        return 0;
-    clx::LTable* tbl = static_cast<clx::LTable*>(h);
-    clx::LTable* mt = tbl_metatable(tbl);
-    //------------------ lua_error() unwinds with longjmp, so the root chain is cut back to the head we entered with
-    clx::RootRange* saved_top_root = clx_L->top_root;
-    //------------------ the proxy metatable carries a __call entry; without a real __call the call must fail like stock
-    if (!mt)
-        return luaL_error(L, "attempt to call a table value");
-    clx::LValue call_func = mt->gettable(clx_L->str_call);
-    if (call_func.type != clx::Function)
-        return luaL_error(L, "attempt to call a %s value", call_func.type == clx::ValueType::Nil
-                ? "table"
-                : clx::stock_type_name(call_func));
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        void* ud_raw = lua_touserdata(L, 1);
+        if (!clx_L || !ud_raw)
+            return 0;
+        clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
+        if (!h || h->type != static_cast<uint8_t>(clx::Table))
+            return 0;
+        clx::LTable* tbl = static_cast<clx::LTable*>(h);
+        clx::LTable* mt = tbl_metatable(tbl);
+        if (!mt)
+            return luaL_error(L, "attempt to call a table value");
+        clx::LValue call_func = mt->gettable(clx_L->str_call);
+        if (call_func.type != clx::Function)
+            return luaL_error(L, "attempt to call a %s value", call_func.type == clx::ValueType::Nil
+                    ? "table"
+                    : clx::stock_type_name(call_func));
 
-    int nargs = lua_gettop(L) - 1;
-    const size_t clx_nargs = static_cast<size_t>(nargs) + 1;
-    clx::LValue* clx_args;
-    clx::LValue stack_buf[16];
-    bool heap = clx_nargs > 16;
-    if (heap)
-        clx_args = new clx::LValue[clx_nargs];
-    else
-        clx_args = stack_buf;
+        clx::LValue self(clx::Table, tbl);
+        clx::RootRange self_rr(clx_L, &self, 1);
+        clx::RootRange call_func_rr(clx_L, &call_func, 1);
 
-    clx::RootRange args_rr(clx_L, clx_args, clx_nargs);
-    clx_args[0] = clx::LValue(clx::Table, tbl);
-    for (int i = 0; i < nargs; ++i)
-        clx_args[i + 1] = clx::vm_to_clx_value_(clx_L, L, i + 2);
+        int top = lua_gettop(L);
+        int nargs = top > 1 ? top - 1 : 0;
+        const size_t clx_nargs = static_cast<size_t>(nargs) + 1;
+        std::vector<clx::LValue> clx_args(clx_nargs);
+        clx::RootRange args_rr(clx_L, clx_args.data(), clx_args.size());
+        clx_args[0] = self;
+        for (int i = 0; i < nargs; ++i)
+            clx_args[static_cast<size_t>(i) + 1] = clx::vm_to_clx_value_(clx_L, L, i + 2);
 
-    clx::MultiValue ret;
-    try {
         static constexpr clx::CallSite call_site = { "__call", 0, false, false };
-        ret = clx::call_function(clx_L, call_func, clx_args, clx_nargs, &call_site);
-    } catch (const clx::LRuntimeException& e) {
-        if (heap)
-            delete[] clx_args;
-        lua_pushlstring(L, e.error_obj.as_string(), e.error_obj.string_len());
-        clx_L->top_root = saved_top_root;
-        lua_error(L);
-        return 0;
-    } catch (const std::exception& e) {
-        if (heap)
-            delete[] clx_args;
-        lua_pushstring(L, e.what());
-        clx_L->top_root = saved_top_root;
-        lua_error(L);
-        return 0;
-    } catch (...) {
-        if (heap)
-            delete[] clx_args;
-        lua_pushstring(L, "unknown error in __call");
-        clx_L->top_root = saved_top_root;
-        lua_error(L);
-        return 0;
-    }
-    if (heap)
-        delete[] clx_args;
-
-    for (size_t i = 0; i < ret.count; ++i)
-        clx::clx_to_vm_value_(clx_L, L, ret[i]);
-    return static_cast<int>(ret.count);
+        clx::MultiValue ret = clx::call_function_rooted(clx_L, call_func, clx_args.data(), clx_args.size(), &call_site);
+        std::vector<clx::LValue> rets(ret.count);
+        for (size_t i = 0; i < rets.size(); ++i)
+            rets[i] = ret[i];
+        clx::RootRange rets_rr(clx_L, rets.data(), rets.size());
+        for (size_t i = 0; i < rets.size(); ++i)
+            clx::clx_to_vm_value_(clx_L, L, rets[i]);
+        return static_cast<int>(rets.size());
+    });
 }
 
 //------------------ clx_vm_proxy_close - Lua __close metamethod
 extern "C" int clx_vm_proxy_close(lua_State* L)
 {
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    void* ud_raw = lua_touserdata(L, 1);
-    if (!clx_L || !ud_raw)
+    return clx::vm_protect(L, [&]() -> int {
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        void* ud_raw = lua_touserdata(L, 1);
+        if (!clx_L || !ud_raw)
+            return 0;
+        clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
+        if (!h || h->type != static_cast<uint8_t>(clx::Table))
+            return 0;
+        clx::LTable* tbl = static_cast<clx::LTable*>(h);
+        clx::LTable* mt = tbl_metatable(tbl);
+        if (!mt)
+            return 0;
+        clx::LValue close_func = mt->gettable(clx_L->str_close);
+        if (close_func.type != clx::Function)
+            return 0;
+        clx::LValue args[2] = { clx::LValue(clx::Table, tbl), clx::LValue() };
+        clx::RootRange close_rr(clx_L, args, 2);
+        clx::RootRange close_func_rr(clx_L, &close_func, 1);
+        try {
+            static constexpr clx::CallSite close_site = { "__close", 0, false, false };
+            clx::call_function_rooted(clx_L, close_func, args, 2, &close_site);
+        } catch (const clx::LRuntimeException& e) {
+            std::fprintf(stderr, "error in __close metamethod: %s\n", e.what());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "error in __close metamethod: %s\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "error in __close metamethod\n");
+        }
         return 0;
-    clx::LHeader* h = *static_cast<clx::LHeader**>(ud_raw);
-    if (!h || h->type != static_cast<uint8_t>(clx::Table))
-        return 0;
-    clx::LTable* tbl = static_cast<clx::LTable*>(h);
-    clx::LTable* mt = tbl_metatable(tbl);
-    if (!mt)
-        return 0;
-    clx::LValue close_func = mt->gettable(clx_L->str_close);
-    if (close_func.type != clx::Function)
-        return 0;
-    clx::LValue args[2] = { clx::LValue(clx::Table, tbl), clx::LValue() };
-    clx::RootRange close_rr(clx_L, args, 2);
-    try {
-        static constexpr clx::CallSite close_site = { "__close", 0, false, false };
-        clx::call_function(clx_L, close_func, args, 2, &close_site);
-    } catch (const clx::LRuntimeException& e) {
-        std::fprintf(stderr, "error in __close metamethod: %s\n", e.what());
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "error in __close metamethod: %s\n", e.what());
-    } catch (...) {
-        std::fprintf(stderr, "error in __close metamethod\n");
-    }
-    return 0;
+    });
 }
 
 //------------------ clx_vm_proxy_gc - Lua __gc metamethod
 extern "C" int clx_vm_proxy_gc(lua_State* L)
 {
-    clx::ProxyNode* node = static_cast<clx::ProxyNode*>(lua_touserdata(L, 1));
-    if (!node || !node->header)
-        return 0;
+    try {
+        clx::ProxyNode* node = static_cast<clx::ProxyNode*>(lua_touserdata(L, 1));
+        if (!node || !node->header)
+            return 0;
 
-    clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
-    if (!clx_L)
-        return 0;
-    clx::DynamicVM* vm = clx::DynamicVM::find(clx_L);
-    if (vm)
-        vm->unlink_proxy(node);
+        clx::LState* clx_L = static_cast<clx::LState*>(lua_touserdata(L, lua_upvalueindex(1)));
+        if (!clx_L)
+            return 0;
+        clx::DynamicVM* vm = clx::DynamicVM::find(clx_L);
+        if (vm)
+            vm->unlink_proxy(node);
+    } catch (...) {
+    }
     return 0;
 }
 }

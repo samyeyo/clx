@@ -24,7 +24,7 @@ VMTableProxy::VMTableProxy(DynamicVM *vm_, int ref, LTable *clx_under)
 
 //------------------ VMTableProxy::~VMTableProxy - release the registry reference
 VMTableProxy::~VMTableProxy() {
-    if (vm && registry_ref != LUA_NOREF) {
+    if (vm && vm->lua_L() && registry_ref != LUA_NOREF) {
         luaL_unref(vm->lua_L(), LUA_REGISTRYINDEX, registry_ref);
         registry_ref = LUA_NOREF;
     }
@@ -34,11 +34,13 @@ VMTableProxy::~VMTableProxy() {
 LValue VMTableProxy::wrap(LState *clx_L, const LValue &src) {
     DynamicVM *vm = DynamicVM::acquire(clx_L);
     lua_State *L = vm->lua_L();
+    LValue src_hold = src;
+    RootRange src_rr(clx_L, &src_hold, 1);
 
     lua_newtable(L);
 
-    if (src.type == Table && src.as_pointer()) {
-        LTable *src_tbl = static_cast<LTable *>(src.as_pointer());
+    if (src_hold.type == Table && src_hold.as_pointer()) {
+        LTable *src_tbl = static_cast<LTable *>(src_hold.as_pointer());
         for (size_t i = 0; i < src_tbl->array_size; ++i) {
             if (src_tbl->array_types[i] != Nil) {
                 LValue key(static_cast<int64_t>(i + 1));

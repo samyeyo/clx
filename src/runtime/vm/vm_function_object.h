@@ -5,8 +5,7 @@
 // │  vm_function_object.h · VMFunction Wrapper  │
 // └─────────────────────────────────────────────┘
 
-#ifndef CLX_VM_FUNCTION_OBJECT_H
-#define CLX_VM_FUNCTION_OBJECT_H
+#pragma once
 
 #include "dynamic_vm.h"
 
@@ -33,5 +32,3 @@ LValue vm_to_clx_function_(LState *clx_L, lua_State *L, int stack_idx);
 bool vm_pcall_function_(LState *clx_L, int lua_ref, const LValue *args, size_t nargs, MultiValue &out);
 
 }
-
-#endif

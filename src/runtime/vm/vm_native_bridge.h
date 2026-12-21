@@ -5,8 +5,7 @@
 // │  vm_native_bridge.h · Native Function Bridge│
 // └─────────────────────────────────────────────┘
 
-#ifndef CLX_VM_NATIVE_BRIDGE_H
-#define CLX_VM_NATIVE_BRIDGE_H
+#pragma once
 
 #include "dynamic_vm.h"
 
@@ -28,5 +27,3 @@ extern "C" {
 int clx_vm_native_bridge_call(lua_State *L);
 int clx_vm_native_bridge_gc(lua_State *L);
 }
-
-#endif

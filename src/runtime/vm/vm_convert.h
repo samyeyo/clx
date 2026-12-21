@@ -5,8 +5,7 @@
 // │  vm_convert.h · Value Conversion Layer      │
 // └─────────────────────────────────────────────┘
 
-#ifndef CLX_VM_CONVERT_H
-#define CLX_VM_CONVERT_H
+#pragma once
 
 #include <clx_runtime.h>
 #include <vector>
@@ -31,6 +30,8 @@ extern void (*clx_free_vm_proxy_ptr)(LState* clx_L, LHeader* proxy);
 
 extern void (*clx_table_release_ptr)(LState* clx_L, LTable* t);
 
+extern void (*clx_vm_release_ptr)(LState* clx_L);
+
 }
 
 extern "C" {
@@ -52,5 +53,3 @@ int clx_vm_proxy_len(lua_State* L);
 //------------------ clx_vm_proxy_gc - pure pointer-surgery unlink from DynamicVM's proxy list
 int clx_vm_proxy_gc(lua_State* L);
 }
-
-#endif
