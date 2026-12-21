@@ -31,7 +31,7 @@ for dir in conformance regression stress edge_cases; do
         name=$(basename "$file" .lua)
         # Skip files handled by dedicated tests below
         case "$file" in
-            conformance/package.lua|conformance/mymod.lua|conformance/test_native_mod.lua|conformance/test_capi_mod.lua|            conformance/test_capi_sched.lua|conformance/test_capi_lightud.lua|conformance/test_capi_gc.lua|conformance/struct_odr_main.lua|conformance/struct_odr_a.lua|conformance/struct_odr_b.lua) continue ;;
+            conformance/package.lua|conformance/mymod.lua|conformance/test_native_mod.lua|conformance/test_capi_mod.lua|            conformance/test_capi_sched.lua|conformance/test_capi_lightud.lua|conformance/test_capi_gc.lua|conformance/struct_odr_main.lua|conformance/struct_odr_a.lua|conformance/struct_odr_b.lua|conformance/crossmod_main.lua|conformance/crossmod_escape.lua|conformance/crossmod_mutator.lua|conformance/crossmod_mutator_meta.lua|conformance/crossmod_owner.lua|conformance/crossmod_const.lua|conformance/crossmod_order.lua) continue ;;
         esac
         if [ "$(basename "$file")" = "load.lua" ]; then
             echo "SKIP: $file (run tests/test-load.sh to exercise --dynamic)"
@@ -354,6 +354,33 @@ else
     FAIL=$((FAIL + 1))
 fi
 rm -f "$SCRIPT_DIR/struct_odr_compile.log" "$SCRIPT_DIR/struct_odr_output.log"
+
+# Cross-module global/table sharing safety (crossmod_main + modules)
+echo ""
+echo "--- crossmod (cross-module sharing safety) ---"
+CROSS_BIN="$SCRIPT_DIR/crossmod_test"
+"$COMPILER" "$SCRIPT_DIR/conformance/crossmod_main.lua" "$SCRIPT_DIR/conformance/crossmod_escape.lua" "$SCRIPT_DIR/conformance/crossmod_mutator.lua" "$SCRIPT_DIR/conformance/crossmod_mutator_meta.lua" "$SCRIPT_DIR/conformance/crossmod_owner.lua" "$SCRIPT_DIR/conformance/crossmod_const.lua" "$SCRIPT_DIR/conformance/crossmod_order.lua" --output "$CROSS_BIN" 2>"$SCRIPT_DIR/crossmod_compile.log"
+if [ -f "$CROSS_BIN" ]; then
+    "$CROSS_BIN" > "$SCRIPT_DIR/crossmod_output.log" 2>&1
+    cross_exit=$?
+    cat "$SCRIPT_DIR/crossmod_output.log"
+    if [ "$cross_exit" -ne 0 ]; then
+        echo "[FAIL] crossmod -- runtime exit code $cross_exit"
+        FAIL=$((FAIL + 1))
+    elif grep -q "\[FAIL\]" "$SCRIPT_DIR/crossmod_output.log"; then
+        echo "[FAIL] crossmod"
+        FAIL=$((FAIL + 1))
+    else
+        echo "[PASS] crossmod"
+        PASS=$((PASS + 1))
+    fi
+    rm -f "$CROSS_BIN"
+else
+    echo "[FAIL] crossmod -- compilation failed"
+    cat "$SCRIPT_DIR/crossmod_compile.log"
+    FAIL=$((FAIL + 1))
+fi
+rm -f "$SCRIPT_DIR/crossmod_compile.log" "$SCRIPT_DIR/crossmod_output.log"
 
 # C++ error line inside a multiline extern block
 echo ""

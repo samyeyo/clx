@@ -35,7 +35,7 @@ set FAIL=0
 :: Walk through subdirectories
 for %%D in (conformance regression stress compiler_killers edge_cases) do (
     if exist "%%D" (
-        for /f "delims=" %%F in ('dir /b "%%D\*.lua" 2^>nul ^| findstr /v /i "^package\.lua$ ^mymod\.lua$ ^test_native_mod\.lua$ ^test_capi_mod\.lua$ ^test_capi_sched\.lua$ ^test_capi_lightud\.lua$ ^test_capi_gc\.lua$ ^load\.lua$ ^struct_odr_main\.lua$ ^struct_odr_a\.lua$ ^struct_odr_b\.lua$"') do (
+        for /f "delims=" %%F in ('dir /b "%%D\*.lua" 2^>nul ^| findstr /v /i "^package\.lua$ ^mymod\.lua$ ^test_native_mod\.lua$ ^test_capi_mod\.lua$ ^test_capi_sched\.lua$ ^test_capi_lightud\.lua$ ^test_capi_gc\.lua$ ^load\.lua$ ^struct_odr_main\.lua$ ^struct_odr_a\.lua$ ^struct_odr_b\.lua$ ^crossmod_main\.lua$ ^crossmod_escape\.lua$ ^crossmod_mutator\.lua$ ^crossmod_mutator_meta\.lua$ ^crossmod_owner\.lua$ ^crossmod_const\.lua$ ^crossmod_order\.lua$"') do (
             set "name=%%~nF"
             set "prefix=%%D_!name!"
 
@@ -359,6 +359,35 @@ if exist "%ODR_BIN%" (
     set /a FAIL+=1
 )
 del /f /q "%SCRIPT_DIR%\struct_odr_compile.log" >nul 2>&1
+
+:: ----------------------------------------------------------------------
+:: Cross-module global/table sharing safety (crossmod_main + modules)
+:: ----------------------------------------------------------------------
+echo.
+echo --- crossmod (cross-module sharing safety) ---
+
+set "CROSS_BIN=%SCRIPT_DIR%\crossmod_test.exe"
+
+"%COMPILER%" "%SCRIPT_DIR%\conformance\crossmod_main.lua" "%SCRIPT_DIR%\conformance\crossmod_escape.lua" "%SCRIPT_DIR%\conformance\crossmod_mutator.lua" "%SCRIPT_DIR%\conformance\crossmod_mutator_meta.lua" "%SCRIPT_DIR%\conformance\crossmod_owner.lua" "%SCRIPT_DIR%\conformance\crossmod_const.lua" "%SCRIPT_DIR%\conformance\crossmod_order.lua" --output "%CROSS_BIN%" > "%SCRIPT_DIR%\crossmod_compile.log" 2>&1
+if exist "%CROSS_BIN%" (
+    "%CROSS_BIN%" > "%SCRIPT_DIR%\crossmod_output.log" 2>&1
+    set "CROSS_EXIT=!errorlevel!"
+    type "%SCRIPT_DIR%\crossmod_output.log"
+    if !CROSS_EXIT! neq 0 (
+        echo [FAIL] crossmod -- runtime exit code !CROSS_EXIT!
+        set /a FAIL+=1
+    ) else (
+        findstr /c:"[FAIL]" "%SCRIPT_DIR%\crossmod_output.log" >nul 2>&1
+        if !errorlevel! equ 0 ( echo [FAIL] crossmod & set /a FAIL+=1 ) else ( echo [PASS] crossmod & set /a PASS+=1 )
+    )
+    del /f /q "%CROSS_BIN%" >nul 2>&1
+    del /f /q "%SCRIPT_DIR%\crossmod_output.log" >nul 2>&1
+) else (
+    echo [FAIL] crossmod -- compilation failed
+    type "%SCRIPT_DIR%\crossmod_compile.log"
+    set /a FAIL+=1
+)
+del /f /q "%SCRIPT_DIR%\crossmod_compile.log" >nul 2>&1
 
 :: ----------------------------------------------------------------------
 :: C++ error line inside a multiline extern block
