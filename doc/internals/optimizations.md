@@ -22,6 +22,32 @@ local x = 1 + 2 + 3  -- the C++ compiler turns this into 6
 Literal string concatenation is *not* folded — it emits a `StringBuilder` fill that
 copies the pieces in at runtime (and the C++ compiler often folds that anyway).
 
+### Global constants across translation units
+
+A root-level literal global assignment (`X = 5`) is folded only when it is the
+single write to that global in the file, no other input file assigns it, no earlier
+reference in source order can read it before the assignment executes, and the file
+has no dynamic global-write hazard (`_G`, `_ENV`, wildcard `global`, `rawset`,
+`setfenv`, loaders, or `require`). The compiler driver parses all input files first
+and threads the union of their global writes into each file's `AnalysisState`, so a
+module constant cannot go stale when another module assigns the same global later.
+`--dynamic`, `--modules`, and a wildcard global also set the dynamic flag, which
+disables global constant folding for every input file.
+
+The scan covers only the Lua input files passed to the same `clx` command. A
+loadable module built with `--shared`, or any binary module loaded at run time, is
+not in that set. Current hazard detection does not recognize `package.loadlib(...)`
+or an aliased `require` (for example `local r = require; r("m")`), so folding can
+stay enabled when such a host loads a module that writes the same global. A
+`--shared` module compiled on its own also does not know that its host may write
+its globals, so its own root constants can be folded. The same applies to a
+statically compiled module (`--static` or `--object`) built in its own `clx`
+invocation and linked into another program later: linked through `--modules`, the
+host disables folding, but the module's own root constants were still folded
+without seeing host writes; linked manually without `--modules`, neither side
+sees the other's writes. Do not rely on cross-TU global constants when a
+separately compiled module may read or write the same global.
+
 ### Numbers without boxes (numeric fast-path)
 
 Lua has two number kinds: integers (`1`, exact) and floats (`1.5`, approximate).
@@ -128,9 +154,10 @@ number without tracing the pattern.
 
 The `pass_table_fields` optimizer pass detects `local bi = bodies[i]` where `bodies` is a
 function parameter, then traces field accesses (`bi.x`, `bi.y`) in BinaryOp nodes to infer
-numeric fields. Both the parameter name and the local name are registered in
-`numeric_table_fields` (on the analysis state) so `yields_number()` proves field reads yield
-numbers.
+numeric fields for the element local. The element local is registered in
+`numeric_table_fields` (on the analysis state) only if it never escapes; the function
+parameter itself is not trusted as a record because callers outside the file can pass any
+table. `yields_number()` then proves element field reads yield numbers.
 
 ```lua
 -- Before: bodies[i].x goes through clx::table_get → as_number()
@@ -230,15 +257,32 @@ element locals in `struct_array_elems` (`src/optimizer/analysis_state.h`).
 and the per-element `x/y/z/vx/vy/vz` math runs on doubles instead of table
 lookups.
 
-Regression tests: `tests/conformance/struct_array_promote.lua` (promoted path) and
-`struct_array_escape.lua` (escaping local stays a table).
+Regression tests: `tests/conformance/struct_array_promote.lua` (promoted path),
+`struct_array_escape.lua` (escaping local stays a table), and the `crossmod_*` suite
+(cross-file table/global sharing safety).
+
+### Numeric table fields and escape filtering
+
+`numeric_table_fields` is only retained for a table local that stays in its declaring
+scope and is used solely through literal string-key field reads and writes. A table that
+is aliased, assigned to a global/field, returned, captured, passed to a call (including
+`setmetatable`), or indexed with a dynamic/non-string key drops its hints and uses the
+generic table path. Field writes that are not proven numeric also drop the field hint, and
+hinted field reads emit checked `clx::coerce_number` instead of a silent `.as_number()`
+conversion, so an unexpected non-number raises the same arithmetic error as stock Lua
+rather than reading as `0.0`. Parameter tables are never trusted as numeric records;
+per-function element locals such as `bi = bodies[i]` keep the hint only when they do not
+escape.
 
 ### Direct table field write (`table_set_direct`)
 
-When the optimizer proves a record field exists (from `numeric_table_fields`), the codegen
-emits `clx::table_set_direct(L, tbl, key, val)` instead of the general `table_set`. The direct
-helper calls `settable()` directly, skipping `set_value()`'s redundant `gettable()` existence
-check.
+When the optimizer proves a record field exists (from the escape-filtered
+`numeric_table_fields`), the codegen emits `clx::table_set_direct(L, tbl, key, val)` instead
+of the general `table_set`. The direct helper calls `settable()` directly, skipping
+`set_value()`'s redundant `gettable()` existence check. Because a table with a hint cannot
+escape or be passed to `setmetatable`, no `__newindex` metamethod can be attached to it;
+any table whose metatable can change from another module keeps the generic `table_set`
+path.
 
 ### Pure numeric array promotion
 
@@ -722,7 +766,9 @@ Object, static, and shared builds do not use these components.
 
 On Linux the driver adds `-rdynamic` only when the program can load code at run
 time (it references `require`, `package`, or `loadlib`, links a `--modules`
-archive, or uses `--dynamic`) or when it builds with `--debug`.
+archive, or uses `--dynamic`) or when it builds with `--debug`. On macOS the same
+condition adds `-Wl,-export_dynamic` and disables LTO for the executable so
+runtime functions and TLS wrappers stay visible to `dlopen`ed modules.
 
 ## 8. Runtime optimizations
 

@@ -288,7 +288,10 @@ clx mylib.lua --object --output mylib   # mylib.o / mylib.obj
 ```
 
 These export a `luaopen_mylib` function that a host C++ program can register and
-call. See the [C++ API](./clx-api.md) for the details.
+call. Globals are optimized only within the files of one `clx` command; a static
+module built separately can fold its own root constants without seeing global
+writes from the host or another module. See the [C++ API](./clx-api.md) for the
+details.
 
 ## Loadable binary modules
 
@@ -419,11 +422,25 @@ no such symbol).
   program exports them (`-rdynamic`) when the program can load code at run time
   (it references `require`, `package`, or `loadlib`, links a `--modules`
   archive, or uses `--dynamic`) or when it builds with `--debug`. On macOS the
-  library resolves them at load time (`-undefined dynamic_lookup`). The program
-  must have the runtime functions the module calls. A program that loads modules
-  through `require` or `package.loadlib` links the full runtime; a `--minimal`
-  build may not have every standard module.
+  library resolves them at load time (`-undefined dynamic_lookup`), and the
+  program exports every runtime symbol (`-export_dynamic`) and skips LTO when it
+  can load code at run time, so unreferenced runtime functions and TLS wrappers
+  stay in the executable. The program must have the runtime functions the
+  module calls. A program that loads modules through `require` or
+  `package.loadlib` links the full runtime; a `--minimal` build may not have
+  every standard module.
 - On Windows the DLL links the runtime archive, so it carries its own copy.
+- Compile-time global constant folding only sees the Lua input files passed to
+  the same `clx` command. A separately compiled module is not scanned, so its
+  global writes cannot invalidate folded constants in the host or in another
+  module. This covers loadable modules (`--shared`, dynamic binary modules) and
+  static modules (`--static`, `--object`). `--dynamic`, `--modules`, and a direct
+  global `require(...)` disable folding in the host, but `package.loadlib(...)`
+  and an aliased `require` do not, and a `--shared` or static module compiled
+  alone can fold its own root constants even if the host writes them. Linked
+  manually without `--modules`, a static module does not disable host folding
+  either. Avoid relying on cross-module global constants for separately compiled
+  modules.
 - `--shared` builds one `.lua` file as a loadable module. C/C++ loadable
   modules are built outside the clx driver (see above). `--modules` names user
   static archives, and those are rejected; std modules come from the program.
