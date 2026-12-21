@@ -339,7 +339,8 @@ static clx::LValue *luaapi_locate(lua_State *L, int idx) {
         long long i = static_cast<long long>(LUA_REGISTRYINDEX) - static_cast<long long>(idx);
         if (!f || !f->ups || i < 1 || static_cast<size_t>(i) > f->ups->size())
             return nullptr;
-        return (*f->ups)[static_cast<size_t>(i) - 1].get();
+        clx::LUpValue &cell = (*f->ups)[static_cast<size_t>(i) - 1];
+        return cell ? &*cell : nullptr;
     }
     if (idx == 0 || !f)
         return nullptr;
@@ -696,8 +697,18 @@ void lua_rotate(lua_State *L, int idx, int n) {
 void lua_copy(lua_State *L, int fromidx, int toidx) {
     clx::LValue *from = luaapi_locate(L, fromidx);
     clx::LValue *to = luaapi_locate(L, toidx);
-    if (from && to)
-        *to = *from;
+    if (!from || !to)
+        return;
+    *to = *from;
+    if (toidx < LUA_REGISTRYINDEX) {
+        ApiFrame *f = L->frames.empty() ? nullptr : &L->frames.back();
+        long long i = static_cast<long long>(LUA_REGISTRYINDEX) - static_cast<long long>(toidx);
+        if (f && f->ups && i >= 1 && static_cast<size_t>(i) <= f->ups->size()) {
+            const clx::LUpValue &cell = (*f->ups)[static_cast<size_t>(i) - 1];
+            if (cell)
+                clx::gc_barrier_cell(L->L, cell, *to);
+        }
+    }
 }
 
 int lua_checkstack(lua_State *L, int n) {
@@ -1170,7 +1181,7 @@ void lua_pushcclosure(lua_State *L, lua_CFunction fn, int n) {
     cells->reserve(static_cast<size_t>(n));
     size_t start = f.stack.size() - static_cast<size_t>(n);
     for (size_t i = 0; i < static_cast<size_t>(n); ++i)
-        cells->push_back(std::make_shared<clx::LValue>(f.stack[start + i]));
+        cells->push_back(clx::make_upvalue(f.stack[start + i]));
     CFuncAdapter ad;
     ad.fn = fn;
     ad.ups = cells;
@@ -2044,6 +2055,10 @@ void lua_upvaluejoin(lua_State *L, int fidx1, int n1, int fidx2, int n2) {
     if (ad1 && ad1->ups && static_cast<size_t>(n1) <= ad1->ups->size())
         (*ad1->ups)[static_cast<size_t>(n1) - 1] = *cell2;
     *cell1 = *cell2;
+    if (fn1->age == clx::AGE_OLD && *cell1) {
+        (*cell1).mark_old();
+        clx::gc_barrier_cell(L->L, *cell1, **cell1);
+    }
 }
 
 void lua_sethook(lua_State *L, lua_Hook func, int mask, int count) {
