@@ -418,6 +418,7 @@ static bool take_stream_error(LState *L, FileUd *f, MultiValue &out) {
 static MultiValue file_read_args(
     LState *L, FileUd *f, const LValue *a, size_t c, bool lenient, const char *fname, bool raise_on_error) {
     outbuf_flush_fp(f->fp);
+    std::clearerr(f->fp);
     if (c == 1) {
         MultiValue result(read_line(L, f->fp));
         MultiValue failed;
@@ -925,6 +926,7 @@ static MultiValue io_read(LState *L, const LValue *args, size_t count) {
     LValue file = default_input;
     FileUd *f = default_file(L, file, "input");
     outbuf_flush_fp(f->fp);
+    std::clearerr(f->fp);
 
     if (count == 0) {
         MultiValue result(read_line(L, f->fp));
