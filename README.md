@@ -18,7 +18,8 @@ Cross-platform ahead-of-time Lua compiler
 <br /><br />
 
 **clx** is a cross-platform ahead-of-time Lua compiler and runtime that generates standalone native executables through modern C++ toolchains.
-**clx** is not trying to be the fastest Lua implementation in every workload.
+
+The current `dev` branch focuses on raw performance. New compiler and runtime optimizations make clx competitive with LuaJIT: it matches or beats LuaJIT on call-heavy, string-heavy, and allocation-heavy code. LuaJIT is still faster on some compute-heavy loops.
 
 ## Quick Start
 
@@ -35,12 +36,13 @@ Hello clx!
 ## What makes clx useful
 
 - **Just write Lua.** clx targets Lua 5.5.1, so your code works like ordinary Lua.
-- **Fast native speed** — your scripts are compiled to native machine code.
-- **Efficient memory management** — a generational garbage collector tuned for short-lived data.
+- **Fast native speed** — your scripts are compiled to optimized native machine code.
+- **Efficient memory management** — a generational garbage collector and several memory efficient optimizations.
 - **Standalone binaries** — no interpreter or extra runtime to install alongside your program.
 - **Small outputs** — size-friendly builds can create very compact executables.
 - **Cross-platform** — works on Linux, macOS, and Windows.
 - **Extensible** — Compatible with the Lua 5.5 C API: just recompile your existing binary modules and clx links them into the final executable seamlessly — no code changes.
+- **No FFI needed** - Use an `extern` function that integrate C++ code inside a Lua script, with seamless function calls from Lua.
 - **A modern C++ API** — the high level `clx.hpp` layer exposes Lua as ordinary C++ objects with automatic onversions and no stack to manage.
 
 ## Examples built with clx
@@ -62,6 +64,8 @@ A Mandelbrot viewer written in Lua and compiled into a standalone native executa
 ## Project status
 
 clx is currently in **beta**. It can already compile real Lua applications, and compatibility and performance work continues.
+
+The current `dev` branch focuses on raw performance. It adds compact table layouts with inline fields, small arrays, method caches, struct and struct-array promotion, numeric flow analysis, direct type checks, SIMD string scans, single-value call paths, and lower allocation and GC overhead. On current tests, clx matches or beats LuaJIT on call-heavy, string-heavy, and allocation-heavy workloads. LuaJIT remains faster on some compute-heavy loops.
 
 > **The official Lua 5.5.1 test suite passes.** The suite runs on Linux, macOS and Windows: all 29 test files (except a few checks that only a bytecode interpreter can satisfy).
 ## Requirements
@@ -97,8 +101,7 @@ clx --help                 # see all options
 
 ## Benchmarks
 
-clx compares well against the reference Lua 5.5 interpreter:
-
+On the `dev`branch, clx performs around 5.5x over Lua 5.5. Clx performs now in the same class as LuaJIT :
 | Script | lua 5.5 | LuaJIT | clx `--fast` |
 |--------|---------|--------|--------------------------|
 | fib.lua | 0.330s (1.00x) | 0.061s (5.40x) | **0.020s (16.48x)** |
@@ -118,6 +121,7 @@ Detailed guides live in the `doc/` directory:
 - [Getting Started](./doc/getting-started.md)
 - [CLI Reference](./doc/cli.md)
 - [Dynamic Lua](./doc/dynamic-lua.md)
+- [Inline C++ (`extern`)](./doc/extern-cpp.md)
 - [Compatibility](./doc/compatibility.md)
 - [Modules](./doc/modules.md)
 - [High Level C++ API](./doc/hl-api.md)
