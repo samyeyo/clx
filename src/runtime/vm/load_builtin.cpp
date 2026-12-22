@@ -243,8 +243,8 @@ static bool vm_debug_getinfo(clx::LState *L, const clx::LValue &fn, const char *
         lua_pop(vL, 1);
         return false;
     }
-    std::string opts = std::string(">") + (what ? what : "flnSu");
-    lua_Debug ar;
+    std::string opts = std::string(">") + (what ? what : "flnSrtu");
+    lua_Debug ar = {};
     if (!lua_getinfo(vL, opts.c_str(), &ar))
         return false;
 
@@ -255,21 +255,38 @@ static bool vm_debug_getinfo(clx::LState *L, const clx::LValue &fn, const char *
         if (value)
             t->settable(LValue(L->intern_string(key)), LValue(L->intern_string(value)));
     };
+    auto set_bytes = [&](const char *key, const char *value, size_t len) {
+        if (value)
+            t->settable(LValue(L->intern_string(key)), LValue(L->intern_string(value, len)));
+    };
     auto set_int = [&](const char *key, int64_t value) { t->settable(LValue(L->intern_string(key)), LValue(value)); };
-    set_str("source", ar.source);
-    set_str("short_src", ar.short_src);
-    set_str("what", ar.what);
-    set_str("name", ar.name);
-    set_str("namewhat", ar.namewhat);
-    set_int("linedefined", ar.linedefined);
-    set_int("lastlinedefined", ar.lastlinedefined);
-    set_int("currentline", ar.currentline);
-    set_int("nups", ar.nups);
-    set_int("nparams", ar.nparams);
-    set_int("ftransfer", ar.ftransfer);
-    set_int("ntransfer", ar.ntransfer);
-    set_int("isvararg", ar.isvararg != 0);
-    set_int("istailcall", ar.istailcall != 0);
+    auto has = [&](char c) { return opts.find(c) != std::string::npos; };
+    if (has('S')) {
+        set_bytes("source", ar.source, ar.srclen);
+        set_str("short_src", ar.short_src);
+        set_str("what", ar.what);
+        set_int("linedefined", ar.linedefined);
+        set_int("lastlinedefined", ar.lastlinedefined);
+    }
+    if (has('l'))
+        set_int("currentline", ar.currentline);
+    if (has('u')) {
+        set_int("nups", ar.nups);
+        set_int("nparams", ar.nparams);
+        set_int("isvararg", ar.isvararg != 0);
+    }
+    if (has('n')) {
+        set_str("name", ar.name);
+        set_str("namewhat", ar.namewhat);
+    }
+    if (has('r')) {
+        set_int("ftransfer", ar.ftransfer);
+        set_int("ntransfer", ar.ntransfer);
+    }
+    if (has('t')) {
+        set_int("istailcall", ar.istailcall != 0);
+        set_int("extraargs", ar.extraargs);
+    }
     out = tbl;
     return true;
 }

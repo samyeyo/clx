@@ -241,7 +241,7 @@ static MultiValue debug_traceback(LState *L, const LValue *args, size_t count) {
 
 //------------------ debug_getinfo: a run-time loaded chunk is described by the embedded VM; AOT closures report unavailable
 static MultiValue debug_getinfo(LState *L, const LValue *args, size_t count) {
-    std::string_view what = "flnSu";
+    std::string_view what = "flnSrtu";
     if (count >= 2 && args[1].type == ValueType::String)
         what = std::string_view(args[1].as_string(), args[1].string_len());
     if (count >= 1 && args[0].type == ValueType::Function && clx_vm_debug_getinfo_hook) {
