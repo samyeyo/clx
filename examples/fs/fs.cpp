@@ -213,7 +213,7 @@ static lua::Results info(std::string path) {
 
     auto stamp = stdfs::last_write_time(target, ec);
     if (!ec) {
-        auto system_time = std::chrono::clock_cast<std::chrono::system_clock>(stamp);
+        auto system_time = std::chrono::system_clock::now() + (stamp - stdfs::file_time_type::clock::now());
         result["modified"] = std::chrono::duration_cast<std::chrono::seconds>(system_time.time_since_epoch()).count();
     }
     return ok(result);
