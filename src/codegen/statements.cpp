@@ -165,10 +165,8 @@ void CodeEmitter::emit_swap_idiom(const SwapIdiomMatch &m, uint32_t tag) {
     emit_native(m.key_a);
     out << "); int64_t _sb" << s << " = static_cast<int64_t>(";
     emit_native(m.key_b);
-    out << "); if (_sa" << s << " >= 1 && _sb" << s << " >= 1 && static_cast<size_t>(_sa" << s << ") <= _sw" << s
-        << "->array_size && static_cast<size_t>(_sb" << s << ") <= _sw" << s
-        << "->array_size && static_cast<size_t>(_sa" << s << ") <= _sw" << s << "->array_cap && static_cast<size_t>(_sb"
-        << s << ") <= _sw" << s << "->array_cap) [[likely]] {"
+    out << "); if ((static_cast<uint64_t>(_sa" << s << ") - 1) < _sw" << s << "->array_size && (static_cast<uint64_t>(_sb" << s
+        << ") - 1) < _sw" << s << "->array_size) [[likely]] {"
         << " clx::TValue _v1" << s << " = _sw" << s << "->array[_sa" << s << " - 1];"
         << " clx::ValueType _y1" << s << " = _sw" << s << "->array_types[_sa" << s << " - 1];"
         << " clx::TValue _v2" << s << " = _sw" << s << "->array[_sb" << s << " - 1];"
@@ -181,7 +179,7 @@ void CodeEmitter::emit_swap_idiom(const SwapIdiomMatch &m, uint32_t tag) {
         << " _sw" << s << "->array_types[_sb" << s << " - 1] = _y1" << s << ";"
         << " clx::table_hint_on_array_write(_sw" << s << ", static_cast<size_t>(_sa" << s << " - 1), _y2" << s
         << "); clx::table_hint_on_array_write(_sw" << s << ", static_cast<size_t>(_sb" << s << " - 1), _y1"
-        << s << "); } else {"
+        << s << "); } else [[unlikely]] {"
         << " clx::LValue _f1" << s << " = ";
     emit_node(m.read_a);
     out << "; clx::LValue _f2" << s << " = ";
@@ -374,6 +372,21 @@ void CodeEmitter::emit_cmp_swap(const CmpSwapMatch &m, uint32_t tag) {
     const std::string s = std::to_string(tag);
     const char *cmp = (m.cmp_op == static_cast<int>(BinaryOp::Le)) ? "<=" : "<";
     const char *fn = (m.cmp_op == static_cast<int>(BinaryOp::Le)) ? "le" : "lt";
+    if (state.cmp_swap_fast_loop && !state.cmp_swap_arr.empty()) {
+        out << "#line " << m.cond_line << " \"" << ctx.filename << "\"\n";
+        out << "{ int64_t _cko1" << s << " = static_cast<int64_t>(";
+        emit_native(m.key_ol);
+        out << ");\nint64_t _cko2" << s << " = static_cast<int64_t>(";
+        emit_native(m.key_or);
+        out << ");\n";
+        out << "if (" << state.cmp_swap_arr << "[_cko1" << s << " - 1].payload.i64 " << cmp << " "
+            << state.cmp_swap_arr << "[_cko2" << s << " - 1].payload.i64) {\n";
+        out << "int64_t _cst" << s << " = " << state.cmp_swap_arr << "[_cko1" << s << " - 1].payload.i64;\n";
+        out << state.cmp_swap_arr << "[_cko1" << s << " - 1].payload.i64 = " << state.cmp_swap_arr << "[_cko2" << s
+            << " - 1].payload.i64;\n";
+        out << state.cmp_swap_arr << "[_cko2" << s << " - 1].payload.i64 = _cst" << s << ";\n}\n}\n";
+        return;
+    }
     out << "#line " << m.cond_line << " \"" << ctx.filename << "\"\n";
     out << "{ clx::LTable* _cs" << s << " = " << hoisted_table_ptr(m.table_ident) << ";\n";
     out << "int64_t _cko1" << s << " = static_cast<int64_t>(";
@@ -392,9 +405,10 @@ void CodeEmitter::emit_cmp_swap(const CmpSwapMatch &m, uint32_t tag) {
     out << "auto" << (_hoist_hdr ? "& " : " ") << "_cscap" << s << " = "
         << (_hoist_hdr ? state.cmp_swap_cap : "_cs" + s + "->array_cap") << ";\n";
     out << "bool _csgen" << s << " = true;\n";
-    out << "if (_cko1" << s << " >= 1 && _cko2" << s << " >= 1 && static_cast<size_t>(_cko1" << s << ") <= _cssz" << s
-        << " && static_cast<size_t>(_cko2" << s << ") <= _cssz" << s << " && static_cast<size_t>(_cko1" << s
-        << ") <= _cscap" << s << " && static_cast<size_t>(_cko2" << s << ") <= _cscap" << s << ") [[likely]] {\n";
+    out << "if (_cko1" << s << " >= 1 && _cko2" << s << " >= 1 && static_cast<size_t>(_cko1" << s
+        << ") <= _cssz" << s << " && static_cast<size_t>(_cko2" << s << ") <= _cssz" << s
+        << " && static_cast<size_t>(_cko1" << s << ") <= _cscap" << s << " && static_cast<size_t>(_cko2" << s
+        << ") <= _cscap" << s << ") [[likely]] {\n";
     out << "#line " << m.body_line << " \"" << ctx.filename << "\"\n";
     out << "clx::TValue _csv1" << s << " = _csarr" << s << "[_cko1" << s << " - 1];\n";
     out << "clx::ValueType _csy1" << s << " = _cstyp" << s << "[_cko1" << s << " - 1];\n";
@@ -423,7 +437,7 @@ void CodeEmitter::emit_cmp_swap(const CmpSwapMatch &m, uint32_t tag) {
         << s << " - 1]);\n";
     out << "}\n_csgen" << s << " = false;\n";
     out << "}\n}\n";
-    out << "if (_csgen" << s << ") {\n";
+    out << "if (_csgen" << s << ") [[unlikely]] {\n";
     out << "L->current_site = " << emit_call_site(m.cond_line, false, false) << ";\n";
     out << "clx::LValue _cg1" << s << " = ";
     emit_node(m.ord_l);

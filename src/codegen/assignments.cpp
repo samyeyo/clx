@@ -289,7 +289,7 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                     if (clx::is_purely_integer_expr(ctx, state, _eta.key)) {
                         out << "int64_t _k = static_cast<int64_t>(";
                         emit_native(_eta.key);
-                        out << "); if (static_cast<uint64_t>(_k - 1) >= static_cast<uint64_t>(" << _esa.length
+                        out << "); if ((static_cast<uint64_t>(_k) - 1) >= static_cast<uint64_t>(" << _esa.length
                             << ")) clx::throw_index_error(L, clx::LValue()); return &" << _esa.cpp_name
                             << "[static_cast<size_t>(_k) - 1]; })();\n";
                     } else {
@@ -1325,9 +1325,9 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
 
             std::string _hpt = hoisted_table_ptr(t_node.as.table_access.table);
             if (!t_name.empty() && state.pure_numeric_arrays.count(t_name)) {
-                out << "{ size_t _n = clx::pure_array_write_index(L, static_cast<double>(";
-                emit_native(t_node.as.table_access.key);
-                out << ")); if (_n >= l_" << t_name << ".size()) l_" << t_name << ".resize(_n + 1); l_" << t_name
+                out << "{ size_t _n = ";
+                emit_pure_array_write_index(t_node.as.table_access.key);
+                out << "; if (_n >= l_" << t_name << ".size()) l_" << t_name << ".resize(_n + 1); l_" << t_name
                     << "[_n] = ";
                 if (v_count > 0) {
                     uint32_t v_idx = ctx.block_statements[first_v];
@@ -1400,10 +1400,21 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                     else
                         out << "clx::LValue()";
                     //------------------ the key is only known to be a number: a non-integral, non-positive or huge value takes the generic store
-                    out << "; double _kd" << t_idx << " = static_cast<double>(";
-                    emit_native(t_node.as.table_access.key);
-                    out << "); size_t _k" << t_idx << " = clx::array_key(_kd" << t_idx << "); if (_k" << t_idx
-                        << " != 0 && _k" << t_idx << " - 1 < _t" << t_idx << "->array_cap) [[likely]] { ";
+                    std::string _kiv = int_key_expr(t_node.as.table_access.key);
+                    std::string _fk;
+                    out << ";";
+                    if (!_kiv.empty()) {
+                        out << " int64_t _ki" << t_idx << " = " << _kiv << "; size_t _k" << t_idx
+                            << " = static_cast<size_t>(_ki" << t_idx << "); if ((static_cast<uint64_t>(_ki" << t_idx
+                            << ") - 1) < _t" << t_idx << "->array_cap) [[likely]] { ";
+                        _fk = "clx::LValue(_ki" + std::to_string(t_idx) + ")";
+                    } else {
+                        out << " double _kd" << t_idx << " = static_cast<double>(";
+                        emit_native(t_node.as.table_access.key);
+                        out << "); size_t _k" << t_idx << " = clx::array_key(_kd" << t_idx << "); if (_k" << t_idx
+                            << " != 0 && _k" << t_idx << " - 1 < _t" << t_idx << "->array_cap) [[likely]] { ";
+                        _fk = numeric_key_expr(t_node.as.table_access.key, "_kd" + std::to_string(t_idx));
+                    }
                     if (!(v_count > 0
                             && yields_number(
                                 ctx, state, ctx.block_statements[first_v], nullptr, state.current_fast_func)))
@@ -1414,12 +1425,8 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                         << " - 1] = _sv" << t_idx << ".type; clx::table_hint_on_array_write(_t" << t_idx << ", _k"
                         << t_idx << " - 1, _sv" << t_idx << ".type); if (_k" << t_idx << " > _t" << t_idx
                         << "->array_size) _t" << t_idx << "->array_size = _k" << t_idx
-                        << "; } else "
-                           "clx::table_set(L, clx::LValue(clx::ValueType::Table, _t"
-                        << t_idx << "), "
-                        << numeric_key_expr(
-                               t_node.as.table_access.key, "_kd" + std::to_string(t_idx))
-                        << ", _sv" << t_idx << "); }\n";
+                        << "; } else [[unlikely]] { clx::table_set(L, clx::LValue(clx::ValueType::Table, _t"
+                        << t_idx << "), " << _fk << ", _sv" << t_idx << "); } }\n";
                 }
             } else {
                 bool key_is_native = false;
@@ -1442,12 +1449,12 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                     std::string _fk = _iv.empty() ? numeric_key_expr(k_idx, "_kd") : std::string("clx::LValue(_ki)");
                     if (!_iv.empty()) {
                         out << " int64_t _ki = " << _iv
-                            << "; size_t _k = static_cast<size_t>(_ki); if (static_cast<uint64_t>(_ki - 1) < _t->array_size && "
-                               "!clx::table_has_newindex(L, _t)) { clx::LValue _sv = ";
+                            << "; size_t _k = static_cast<size_t>(_ki); if ((static_cast<uint64_t>(_ki) - 1) < _t->array_size && "
+                               "(_t->array_types[_k - 1] != clx::ValueType::Nil || !clx::table_has_newindex(L, _t))) { clx::LValue _sv = ";
                     } else {
                         out << " double _kd = static_cast<double>(";
                         emit_native(k_idx);
-                        out << "); size_t _k = clx::array_key(_kd); if (_k != 0 && !clx::table_has_newindex(L, _t) && _k - 1 < _t->array_size) { clx::LValue _sv = ";
+                        out << "); size_t _k = clx::array_key(_kd); if (_k != 0 && _k - 1 < _t->array_size && (_t->array_types[_k - 1] != clx::ValueType::Nil || !clx::table_has_newindex(L, _t))) { clx::LValue _sv = ";
                     }
                     if (v_count > 0)
                         emit_node(ctx.block_statements[first_v]);
@@ -1458,14 +1465,14 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                     if (!lhs_val_numeric)
                         out << "; clx::gc_barrier_table(L, _t, _sv)";
                     out << "; _t->array[_k - 1] = _sv.val; _t->array_types[_k - 1] = _sv.type; "
-                           "clx::table_hint_on_array_write(_t, _k - 1, _sv.type); } else "
+                           "clx::table_hint_on_array_write(_t, _k - 1, _sv.type); } else [[unlikely]] { "
                            "clx::table_set(L, clx::LValue(clx::ValueType::Table, _t), "
                         << _fk << ", ";
                     if (v_count > 0)
                         emit_node(ctx.block_statements[first_v]);
                     else
                         out << "clx::LValue()";
-                    out << "); }\n";
+                    out << "); } }\n";
                 } else {
                     uint32_t kt = t_node.as.table_access.key;
                     if (kt < ctx.nodes.size() && ctx.nodes[kt].type == NodeType::String) {
@@ -1581,7 +1588,7 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                                    "&& (_t->array_types[_slot] != clx::ValueType::Nil || !clx::table_has_newindex(L, _t))) [[likely]] { "
                                    "clx::gc_barrier_table(L, _t, _val); _t->array[_slot] = _val.val; "
                                    "_t->array_types[_slot] = _val.type; clx::table_hint_on_array_write(_t, _slot, _val.type); "
-                                   "} else clx::table_set(L, clx::LValue(clx::ValueType::Table, _t), _key, _val); }\n";
+                                   "} else [[unlikely]] { clx::table_set(L, clx::LValue(clx::ValueType::Table, _t), _key, _val); } }\n";
                         } else {
                             out << "clx::table_set(L, ";
                             emit_node(t_node.as.table_access.table);
@@ -2196,9 +2203,9 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
             std::string _hpt = hoisted_table_ptr(t_node.as.table_access.table);
             if (_struct_done || _elem_done) {
             } else if (!t_name.empty() && state.pure_numeric_arrays.count(t_name)) {
-                out << "l_" << t_name << "[clx::pure_array_write_index(L, static_cast<double>(";
-                emit_native(t_node.as.table_access.key);
-                out << "))] = " << num_str << ";\n";
+                out << "l_" << t_name << "[";
+                emit_pure_array_write_index(t_node.as.table_access.key);
+                out << "] = " << num_str << ";\n";
             } else if (state.bce_safe_nodes.count(t_idx)) {
                 out << "{ ";
                 if (!_hpt.empty()) {
@@ -2210,13 +2217,27 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                         << t_idx << "); clx::LTable* _t" << t_idx << " = static_cast<clx::LTable*>(_tb" << t_idx
                         << ".as_pointer());";
                 }
-                //------------------ a negative key must not wrap into a slot index: it takes the generic store of its own integer key
-                out << " int64_t _ki" << t_idx << " = static_cast<int64_t>(";
-                emit_native(t_node.as.table_access.key);
-                out << "); size_t _k" << t_idx << " = (_ki" << t_idx << " >= 1) ? static_cast<size_t>(_ki" << t_idx
-                    << ") : 0; if (_k" << t_idx << " != 0 && !clx::table_has_newindex(L, _t" << t_idx << ") && _k"
-                    << t_idx << " - 1 < _t" << t_idx << "->array_cap) [[likely]] { clx::LValue _sv" << t_idx << " = "
-                    << val_str << "; ";
+                std::string _kiv = int_key_expr(t_node.as.table_access.key);
+                std::string _fk;
+                if (!_kiv.empty()) {
+                    out << " int64_t _ki" << t_idx << " = " << _kiv << "; size_t _k" << t_idx
+                        << " = static_cast<size_t>(_ki" << t_idx << "); if ((static_cast<uint64_t>(_ki" << t_idx
+                        << ") - 1) < _t" << t_idx << "->array_cap && ((_k" << t_idx << " - 1 < _t" << t_idx
+                        << "->array_size && _t" << t_idx << "->array_types[_k" << t_idx
+                        << " - 1] != clx::ValueType::Nil) || !clx::table_has_newindex(L, _t" << t_idx
+                        << "))) [[likely]] { clx::LValue _sv" << t_idx << " = " << val_str << "; ";
+                    _fk = "clx::LValue(_ki" + std::to_string(t_idx) + ")";
+                } else {
+                    out << " int64_t _ki" << t_idx << " = static_cast<int64_t>(";
+                    emit_native(t_node.as.table_access.key);
+                    out << "); size_t _k" << t_idx << " = (_ki" << t_idx << " >= 1) ? static_cast<size_t>(_ki" << t_idx
+                        << ") : 0; if (_k" << t_idx << " != 0 && _k" << t_idx << " - 1 < _t" << t_idx
+                        << "->array_cap && ((_k" << t_idx << " - 1 < _t" << t_idx << "->array_size && _t" << t_idx
+                        << "->array_types[_k" << t_idx << " - 1] != clx::ValueType::Nil) || !clx::table_has_newindex(L, _t" << t_idx
+                        << "))) [[likely]] { clx::LValue _sv" << t_idx
+                        << " = " << val_str << "; ";
+                    _fk = "clx::LValue(_ki" + std::to_string(t_idx) + ")";
+                }
                 if (!val_is_number)
                     out << "clx::gc_barrier_table(L, _t" << t_idx << ", _sv" << t_idx << "); ";
                 out << "if (_k" << t_idx << " - 1 > _t" << t_idx << "->array_size) clx::table_fill_gap(_t" << t_idx
@@ -2225,8 +2246,8 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                     << t_idx << ".type; clx::table_hint_on_array_write(_t" << t_idx << ", _k" << t_idx
                     << " - 1, _sv" << t_idx << ".type); if (_k" << t_idx << " > _t" << t_idx << "->array_size) _t"
                     << t_idx << "->array_size = _k" << t_idx
-                    << "; } else clx::table_set(L, clx::LValue(clx::ValueType::Table, _t" << t_idx
-                    << "), clx::LValue(_ki" << t_idx << "), " << val_str << "); }\n";
+                    << "; } else [[unlikely]] { clx::table_set(L, clx::LValue(clx::ValueType::Table, _t" << t_idx
+                    << "), " << _fk << ", " << val_str << "); } }\n";
             } else {
                 bool key_is_native = false;
                 uint32_t k_idx = t_node.as.table_access.key;
@@ -2248,21 +2269,21 @@ void CodeEmitter::emitAssignmentLike(const ASTNode &node, uint32_t node_idx) {
                     std::string _fk = _iv.empty() ? numeric_key_expr(k_idx, "_kdw") : std::string("clx::LValue(_ki)");
                     if (!_iv.empty()) {
                         out << " int64_t _ki = " << _iv
-                            << "; size_t _k = static_cast<size_t>(_ki); if (static_cast<uint64_t>(_ki - 1) < _t->array_size && "
-                               "!clx::table_has_newindex(L, _t)) [[likely]] { clx::LValue _svw = "
+                            << "; size_t _k = static_cast<size_t>(_ki); if ((static_cast<uint64_t>(_ki) - 1) < _t->array_size && "
+                               "(_t->array_types[_k - 1] != clx::ValueType::Nil || !clx::table_has_newindex(L, _t))) [[likely]] { clx::LValue _svw = "
                             << val_str << "; ";
                     } else {
                         out << " double _kdw = static_cast<double>(";
                         emit_native(k_idx);
-                        out << "); size_t _k = clx::array_key(_kdw); if (_k != 0 && !clx::table_has_newindex(L, _t) && _k - 1 < _t->array_size) [[likely]] { clx::LValue _svw = "
+                        out << "); size_t _k = clx::array_key(_kdw); if (_k != 0 && _k - 1 < _t->array_size && (_t->array_types[_k - 1] != clx::ValueType::Nil || !clx::table_has_newindex(L, _t))) [[likely]] { clx::LValue _svw = "
                             << val_str << "; ";
                     }
                     if (!val_is_number)
                         out << "clx::gc_barrier_table(L, _t, _svw); ";
                     out << "_t->array[_k - 1] = _svw.val; _t->array_types[_k - 1] = _svw.type; "
                            "clx::table_hint_on_array_write(_t, _k - 1, _svw.type); "
-                           "} else clx::table_set(L, clx::LValue(clx::ValueType::Table, _t), "
-                        << _fk << ", " << val_str << "); }\n";
+                           "} else [[unlikely]] { clx::table_set(L, clx::LValue(clx::ValueType::Table, _t), "
+                        << _fk << ", " << val_str << "); } }\n";
                 } else {
                     uint32_t kt2 = t_node.as.table_access.key;
                     if (kt2 < ctx.nodes.size() && ctx.nodes[kt2].type == NodeType::String) {

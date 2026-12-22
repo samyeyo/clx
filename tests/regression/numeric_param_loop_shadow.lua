@@ -33,6 +33,26 @@ local function call_with_local(t)
     return add_one(v)
 end
 
+local function shadowed_parameter(N)
+    local delta = 2.0 / N
+    local count = 0
+    for i = 0, N - 1 do
+        count = count + 1
+    end
+    return delta, count
+end
+
+local function shadowed_local()
+    local N = 4
+    return N * 2
+end
+
+N = N or 1200
+local delta, count = shadowed_parameter(10)
+eq(delta, 0.2, "parameter shadows global in arithmetic")
+eq(count, 10, "parameter shadows global in loop bound")
+eq(shadowed_local(), 8, "local shadows global in arithmetic")
+
 other_function()
 local value = setmetatable({}, { __add = function(a, b) return 99 end })
 eq(call_with_local(value), 99, "local shadowed by loop variable")

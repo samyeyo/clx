@@ -120,7 +120,7 @@ void CodeEmitter::emit_native(uint32_t n_idx) {
         }
         if (n.type == NodeType::Identifier) {
             std::string_view name(n.as.ident.name, n.as.ident.length);
-            if (state.global_constants.count(name)) {
+            if (n.as.ident.is_global && state.global_constants.count(name)) {
                 out << state.global_constants[name];
                 return;
             }
@@ -333,30 +333,50 @@ void CodeEmitter::emit_native(uint32_t n_idx) {
                 return;
             }
             if (!t_name.empty() && state.pure_numeric_arrays.count(t_name)) {
-                out << "l_" << t_name << "[clx::pure_array_index(L, static_cast<double>(";
-                emit_native(n.as.table_access.key);
-                out << "), l_" << t_name << ".size())]";
+                out << "l_" << t_name << "[";
+                emit_pure_array_index(t_name, n.as.table_access.key);
+                out << "]";
                 return;
             }
             if (state.bce_safe_nodes.count(n_idx)) {
+                std::string _iv = int_key_expr(n.as.table_access.key);
                 if (state.in_multi_impl)
                     out << "clx::coerce_number(L, ";
                 out << "([&](){ clx::LValue _tb" << n_idx << " = ";
                 emit_node(n.as.table_access.table);
-                out << "; size_t _k" << n_idx << " = static_cast<size_t>(";
-                emit_native(n.as.table_access.key);
-                out << "); if (_tb" << n_idx << ".type != clx::ValueType::Table) ";
-                if (state.in_multi_impl)
-                    out << "return clx::table_get_int(L, _tb" << n_idx << ", _k" << n_idx << ");";
-                else
-                    out << "return clx::table_get_int(L, _tb" << n_idx << ", _k" << n_idx << ").as_number();";
-                out << " clx::LTable* _t" << n_idx << " = static_cast<clx::LTable*>(_tb" << n_idx
-                    << ".as_pointer()); return clx::table_get_array_slot(L, _t" << n_idx << ", _k" << n_idx
-                    << "); }())";
+                if (!_iv.empty()) {
+                    out << "; int64_t _ki" << n_idx << " = " << _iv << "; if (_tb" << n_idx
+                        << ".type != clx::ValueType::Table) [[unlikely]] return ";
+                    if (state.in_multi_impl)
+                        out << "clx::table_get(L, _tb" << n_idx << ", clx::LValue(_ki" << n_idx << "));";
+                    else
+                        out << "clx::table_get(L, _tb" << n_idx << ", clx::LValue(_ki" << n_idx << ")).as_number();";
+                    out << " clx::LTable* _t" << n_idx << " = static_cast<clx::LTable*>(_tb" << n_idx << ".as_pointer()); return ";
+                    if (state.in_multi_impl)
+                        out << "clx::table_get_array_slot(L, _t" << n_idx << ", static_cast<size_t>(_ki" << n_idx
+                            << ")); }())";
+                    else
+                        out << "clx::table_get_array_number(L, _t" << n_idx << ", static_cast<size_t>(_ki" << n_idx
+                            << ")); }())";
+                } else {
+                    out << "; double _kd" << n_idx << " = static_cast<double>(";
+                    emit_native(n.as.table_access.key);
+                    out << "); size_t _k" << n_idx << " = clx::array_key(_kd" << n_idx << "); if (_tb" << n_idx
+                        << ".type != clx::ValueType::Table) [[unlikely]] return ";
+                    if (state.in_multi_impl)
+                        out << "clx::table_get(L, _tb" << n_idx << ", clx::key_of(_kd" << n_idx << "));";
+                    else
+                        out << "clx::table_get(L, _tb" << n_idx << ", clx::key_of(_kd" << n_idx << ")).as_number();";
+                    out << " clx::LTable* _t" << n_idx << " = static_cast<clx::LTable*>(_tb" << n_idx << ".as_pointer()); return ";
+                    if (state.in_multi_impl)
+                        out << "clx::table_get_array_slot(L, _t" << n_idx << ", _k" << n_idx << ", clx::key_of(_kd"
+                            << n_idx << ")); }())";
+                    else
+                        out << "clx::table_get_array_number(L, _t" << n_idx << ", _k" << n_idx << ", clx::key_of(_kd"
+                            << n_idx << ")); }())";
+                }
                 if (state.in_multi_impl)
                     out << ")";
-                else
-                    out << ".as_number()";
                 return;
             }
             bool pure_t = ctx.nodes[n.as.table_access.table].type == NodeType::Identifier;
@@ -374,22 +394,42 @@ void CodeEmitter::emit_native(uint32_t n_idx) {
                         << "->array[" << _gi << "].payload.i64) : " << _g << "->array[" << _gi
                         << "].payload.f64) : ";
                 }
+                std::string _iv = int_key_expr(n.as.table_access.key);
                 if (state.in_multi_impl)
                     out << "clx::coerce_number(L, ";
                 out << "([&](){ clx::LValue _b" << n_idx << " = ";
                 emit_node(n.as.table_access.table);
-                out << "; size_t _idx" << n_idx << " = static_cast<size_t>(";
-                emit_native(n.as.table_access.key);
-                out << ") - 1; if (_b" << n_idx << ".type != clx::ValueType::Table) ";
-                if (state.in_multi_impl)
-                    out << "return clx::table_get_int(L, _b" << n_idx << ", _idx" << n_idx << " + 1);";
-                else
-                    out << "return clx::table_get_int(L, _b" << n_idx << ", _idx" << n_idx << " + 1).as_number();";
-                out << " auto* _t" << n_idx << " = static_cast<clx::LTable*>(_b" << n_idx
-                    << ".as_pointer()); return clx::table_get_array_slot(L, _t" << n_idx << ", _idx" << n_idx << " + 1)";
-                if (!state.in_multi_impl)
-                    out << ".as_number()";
-                out << "; }())";
+                if (!_iv.empty()) {
+                    out << "; int64_t _ki" << n_idx << " = " << _iv << "; if (_b" << n_idx
+                        << ".type != clx::ValueType::Table) [[unlikely]] return ";
+                    if (state.in_multi_impl)
+                        out << "clx::table_get(L, _b" << n_idx << ", clx::LValue(_ki" << n_idx << "));";
+                    else
+                        out << "clx::table_get(L, _b" << n_idx << ", clx::LValue(_ki" << n_idx << ")).as_number();";
+                    out << " clx::LTable* _t" << n_idx << " = static_cast<clx::LTable*>(_b" << n_idx << ".as_pointer()); return ";
+                    if (state.in_multi_impl)
+                        out << "clx::table_get_array_slot(L, _t" << n_idx << ", static_cast<size_t>(_ki" << n_idx
+                            << ")); }())";
+                    else
+                        out << "clx::table_get_array_number(L, _t" << n_idx << ", static_cast<size_t>(_ki" << n_idx
+                            << ")); }())";
+                } else {
+                    out << "; double _kd" << n_idx << " = static_cast<double>(";
+                    emit_native(n.as.table_access.key);
+                    out << "); size_t _k" << n_idx << " = clx::array_key(_kd" << n_idx << "); if (_b" << n_idx
+                        << ".type != clx::ValueType::Table) [[unlikely]] return ";
+                    if (state.in_multi_impl)
+                        out << "clx::table_get(L, _b" << n_idx << ", clx::key_of(_kd" << n_idx << "));";
+                    else
+                        out << "clx::table_get(L, _b" << n_idx << ", clx::key_of(_kd" << n_idx << ")).as_number();";
+                    out << " clx::LTable* _t" << n_idx << " = static_cast<clx::LTable*>(_b" << n_idx << ".as_pointer()); return ";
+                    if (state.in_multi_impl)
+                        out << "clx::table_get_array_slot(L, _t" << n_idx << ", _k" << n_idx << ", clx::key_of(_kd"
+                            << n_idx << ")); }())";
+                    else
+                        out << "clx::table_get_array_number(L, _t" << n_idx << ", _k" << n_idx << ", clx::key_of(_kd"
+                            << n_idx << ")); }())";
+                }
                 if (state.in_multi_impl)
                     out << ")";
                 if (_gd)
@@ -581,9 +621,9 @@ void CodeEmitter::emit_condition(uint32_t c_idx) {
                 ctx.nodes[c.as.table_access.table].as.ident.name, ctx.nodes[c.as.table_access.table].as.ident.length);
         }
         if (!t_name.empty() && state.pure_numeric_arrays.count(t_name)) {
-            out << "l_" << t_name << "[clx::pure_array_index(L, static_cast<double>(";
-            emit_native(c.as.table_access.key);
-            out << "), l_" << t_name << ".size())] != 0.0";
+            out << "l_" << t_name << "[";
+            emit_pure_array_index(t_name, c.as.table_access.key);
+            out << "] != 0.0";
             return;
         }
     }
@@ -1730,8 +1770,8 @@ bool CodeEmitter::try_emit_array_cmp(int cmp_op, uint32_t l_idx, uint32_t r_idx,
     emit_native(lk);
     out << "); int64_t _kb = static_cast<int64_t>(";
     emit_native(rk);
-    out << "); if (_ka >= 1 && _kb >= 1 && static_cast<size_t>(_ka) <= _ca->array_size"
-           " && static_cast<size_t>(_kb) <= _cb->array_size) [[likely]] {"
+    out << "); if ((static_cast<uint64_t>(_ka) - 1) < _ca->array_size"
+           " && (static_cast<uint64_t>(_kb) - 1) < _cb->array_size) [[likely]] {"
            " clx::ValueType _tya = _ca->array_types[_ka - 1]; clx::ValueType _tyb = _cb->array_types[_kb - 1];"
            " if (_tya == clx::ValueType::Int64 && _tyb == clx::ValueType::Int64) [[likely]]"
            " return "
@@ -2300,9 +2340,9 @@ void CodeEmitter::emitTableOp(int bin_op, uint32_t lhs_tbl, uint32_t lhs_key, ui
         std::string_view _pnm(ctx.nodes[lhs_tbl].as.ident.name, ctx.nodes[lhs_tbl].as.ident.length);
         if (state.pure_numeric_arrays.count(_pnm)) {
             static const char *_pops[] = { "", " += ", " -= ", " *= ", " /= " };
-            out << "l_" << _pnm << "[clx::pure_array_index(L, static_cast<double>(";
-            emit_native(lhs_key);
-            out << "), l_" << _pnm << ".size())]" << _pops[bin_op];
+            out << "l_" << _pnm << "[";
+            emit_pure_array_index(_pnm, lhs_key);
+            out << "]" << _pops[bin_op];
             emit_native(const_idx);
             out << ";\n";
             return;
@@ -2475,9 +2515,9 @@ void CodeEmitter::emitTableAccessRegular(const ASTNode &node, uint32_t node_idx)
     if (!t_name.empty() && state.pure_numeric_arrays.count(t_name)) {
         out << "clx::LValue(static_cast<"
             << (state.int_numeric_arrays.count(std::string(t_name)) ? "int64_t" : "double") << ">(l_" << t_name
-            << "[clx::pure_array_index(L, static_cast<double>(";
-        emit_native(node.as.table_access.key);
-        out << "), l_" << t_name << ".size())]))";
+            << "[";
+        emit_pure_array_index(t_name, node.as.table_access.key);
+        out << "]))";
         return;
     }
     if (!t_name.empty() && node.as.table_access.key < ctx.nodes.size()
@@ -2510,6 +2550,7 @@ void CodeEmitter::emitTableAccessRegular(const ASTNode &node, uint32_t node_idx)
     }
     std::string _hp = hoisted_table_ptr(node.as.table_access.table);
     if (state.bce_safe_nodes.count(node_idx)) {
+        std::string _iv = int_key_expr(node.as.table_access.key);
         out << "([&](){ ";
         if (!_hp.empty()) {
             out << "clx::LTable* _t" << node_idx << " = " << _hp << ";";
@@ -2518,16 +2559,28 @@ void CodeEmitter::emitTableAccessRegular(const ASTNode &node, uint32_t node_idx)
             emit_node(node.as.table_access.table);
             out << ";";
         }
-        out << " size_t _k" << node_idx << " = static_cast<size_t>(";
-        emit_native(node.as.table_access.key);
-        out << ");";
-        if (_hp.empty()) {
-            //------------------ a non-table receiver indexes generically, honouring a primitive type metatable instead of erroring
-            out << " if (_tb" << node_idx << ".type != clx::ValueType::Table) return clx::table_get_int(L, _tb"
-                << node_idx << ", _k" << node_idx << "); clx::LTable* _t" << node_idx
-                << " = static_cast<clx::LTable*>(_tb" << node_idx << ".as_pointer());";
+        if (!_iv.empty()) {
+            out << " int64_t _ki" << node_idx << " = " << _iv << ";";
+            if (_hp.empty()) {
+                //------------------ a non-table receiver indexes generically, honouring a primitive type metatable instead of erroring
+                out << " if (_tb" << node_idx << ".type != clx::ValueType::Table) [[unlikely]] { return clx::table_get(L, _tb"
+                    << node_idx << ", clx::LValue(_ki" << node_idx << ")); } clx::LTable* _t" << node_idx
+                    << " = static_cast<clx::LTable*>(_tb" << node_idx << ".as_pointer());";
+            }
+            out << " return clx::table_get_array_slot(L, _t" << node_idx << ", static_cast<size_t>(_ki" << node_idx
+                << ")); }())";
+        } else {
+            out << " size_t _k" << node_idx << " = static_cast<size_t>(";
+            emit_native(node.as.table_access.key);
+            out << ");";
+            if (_hp.empty()) {
+                //------------------ a non-table receiver indexes generically, honouring a primitive type metatable instead of erroring
+                out << " if (_tb" << node_idx << ".type != clx::ValueType::Table) [[unlikely]] { return clx::table_get_int(L, _tb"
+                    << node_idx << ", _k" << node_idx << "); } clx::LTable* _t" << node_idx
+                    << " = static_cast<clx::LTable*>(_tb" << node_idx << ".as_pointer());";
+            }
+            out << " return clx::table_get_array_slot(L, _t" << node_idx << ", _k" << node_idx << "); }())";
         }
-        out << " return clx::table_get_array_slot(L, _t" << node_idx << ", _k" << node_idx << "); }())";
     } else {
         bool key_is_native = false;
         uint32_t k_idx = node.as.table_access.key;
@@ -2609,12 +2662,13 @@ void CodeEmitter::emitTableAccessRegular(const ASTNode &node, uint32_t node_idx)
                     out << "); size_t _k = clx::array_key(_kd);";
                 }
                 if (_hp.empty()) {
-                    out << " if (_b.type != clx::ValueType::Table) return clx::table_get(L, _b, " << _fk << ");";
+                    out << " if (_b.type != clx::ValueType::Table) [[unlikely]] { return clx::table_get(L, _b, " << _fk << "); }";
                     out << " clx::LTable* _t = static_cast<clx::LTable*>(_b.as_pointer());";
                 }
                 if (!_iv.empty())
-                    out << " size_t _k = (static_cast<uint64_t>(_ki - 1) < _t->array_size) ? static_cast<size_t>(_ki) : 0;";
-                out << " return clx::table_get_array_slot(L, _t, _k, " << _fk << "); }())";
+                    out << " return clx::table_get_array_slot(L, _t, static_cast<size_t>(_ki)); }())";
+                else
+                    out << " return clx::table_get_array_slot(L, _t, _k, " << _fk << "); }())";
             }
         } else {
             uint32_t kt = node.as.table_access.key;

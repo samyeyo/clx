@@ -193,6 +193,7 @@ struct AnalysisState {
     std::string cmp_swap_typ;
     std::string cmp_swap_sz;
     std::string cmp_swap_cap;
+    bool cmp_swap_fast_loop = false;
     //------------------ suppress_stmt_site: statement whose block-level current_site store the fusion already covers
     uint32_t suppress_stmt_site = 0xFFFFFFFF;
     std::string_view current_fast_func;

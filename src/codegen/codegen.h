@@ -118,6 +118,10 @@ private:
     std::string int_shadow_expr(uint32_t expr_idx, const std::string &flag_expr);
     //------------------ int_key_expr: exact C++ int64 text for a key known to be an integer, or an empty string
     std::string int_key_expr(uint32_t key_idx);
+    //------------------ emit_pure_array_index: emit the 1-based index expression for a promoted numeric array read
+    void emit_pure_array_index(std::string_view table_name, uint32_t key_idx);
+    //------------------ emit_pure_array_write_index: emit the 0-based index expression for a promoted numeric array write
+    void emit_pure_array_write_index(uint32_t key_idx);
     //------------------ numeric_key_expr: LValue key for a numeric node, preserving an exact Int64 subtype
     std::string numeric_key_expr(uint32_t key_idx, std::string_view kd);
     //------------------ fast_call_box_flag: C++ bool expression restoring the return subtype of a fast call

@@ -367,7 +367,46 @@ void CodeEmitter::emitForStatement(const ASTNode &node, uint32_t node_idx) {
     auto _saved_cs_typ = state.cmp_swap_typ;
     auto _saved_cs_sz = state.cmp_swap_sz;
     auto _saved_cs_cap = state.cmp_swap_cap;
+    auto _saved_cs_fast = state.cmp_swap_fast_loop;
     uint32_t _cs_if = 0xFFFFFFFF;
+    bool _cs_affine = false;
+    int64_t _cs_minoff = 0;
+    int64_t _cs_maxoff = 0;
+    auto _cs_key_off = [&](uint32_t e, int64_t &off) -> bool {
+        while (e < ctx.nodes.size() && ctx.nodes[e].type == NodeType::ParenExpression)
+            e = ctx.nodes[e].as.paren_expr.expr;
+        if (e >= ctx.nodes.size())
+            return false;
+        const auto &kn = ctx.nodes[e];
+        if (kn.type == NodeType::Identifier && std::string_view(kn.as.ident.name, kn.as.ident.length) == var_name) {
+            off = 0;
+            return true;
+        }
+        if (kn.type == NodeType::BinaryOp
+            && (kn.as.bin_op.op == static_cast<int>(BinaryOp::Add) || kn.as.bin_op.op == static_cast<int>(BinaryOp::Sub))) {
+            auto is_var = [&](uint32_t x) {
+                return x < ctx.nodes.size() && ctx.nodes[x].type == NodeType::Identifier
+                    && std::string_view(ctx.nodes[x].as.ident.name, ctx.nodes[x].as.ident.length) == var_name;
+            };
+            auto is_int = [&](uint32_t x, int64_t &v) {
+                if (x >= ctx.nodes.size() || ctx.nodes[x].type != NodeType::Integer)
+                    return false;
+                v = ctx.nodes[x].as.integer.val;
+                return true;
+            };
+            int64_t cv = 0;
+            if (is_var(kn.as.bin_op.left) && is_int(kn.as.bin_op.right, cv)) {
+                off = kn.as.bin_op.op == static_cast<int>(BinaryOp::Sub) ? -cv : cv;
+                return true;
+            }
+            if (kn.as.bin_op.op == static_cast<int>(BinaryOp::Add) && is_var(kn.as.bin_op.right)
+                && is_int(kn.as.bin_op.left, cv)) {
+                off = cv;
+                return true;
+            }
+        }
+        return false;
+    };
     if (node.as.for_stmt.body_block != 0xFFFFFFFF) {
         const auto &_bb = ctx.nodes[node.as.for_stmt.body_block];
         if (_bb.type == NodeType::Block && _bb.as.block.count == 1) {
@@ -386,13 +425,21 @@ void CodeEmitter::emitForStatement(const ASTNode &node, uint32_t node_idx) {
                         state.cmp_swap_typ = "_cstypL" + std::to_string(node_idx);
                         state.cmp_swap_sz = "_csszL" + std::to_string(node_idx);
                         state.cmp_swap_cap = "_cscapL" + std::to_string(node_idx);
+                        int64_t _o1 = 0, _o2 = 0;
+                        if (_cs_key_off(_csmh.key_ol, _o1) && _cs_key_off(_csmh.key_or, _o2) && _o1 >= 0 && _o2 >= 0
+                            && _o1 <= 1000000 && _o2 <= 1000000) {
+                            _cs_affine = true;
+                            _cs_minoff = std::min(_o1, _o2);
+                            _cs_maxoff = std::max(_o1, _o2);
+                        }
                     }
                 }
             }
         }
     }
 
-    auto emit_for_body = [&](bool body_is_int) {
+    auto emit_for_body = [&](bool body_is_int, bool _fast_body = false) {
+        (void)_fast_body;
         size_t _nn_sz = state.native_numbers.size();
         bool _had_ni = state.native_integers.count(std::string(var_name)) > 0;
         if (is_cap || !is_n) {
@@ -461,7 +508,11 @@ void CodeEmitter::emitForStatement(const ASTNode &node, uint32_t node_idx) {
             uint32_t _prev_suppress = state.suppress_stmt_site;
             if (_cs_if != 0xFFFFFFFF)
                 state.suppress_stmt_site = _cs_if;
+            bool _prev_fast = state.cmp_swap_fast_loop;
+            if (_fast_body)
+                state.cmp_swap_fast_loop = true;
             emit_node(node.as.for_stmt.body_block);
+            state.cmp_swap_fast_loop = _prev_fast;
             state.suppress_stmt_site = _prev_suppress;
             state.skip_block_braces = prev_skip;
         }
@@ -475,15 +526,39 @@ void CodeEmitter::emitForStatement(const ASTNode &node, uint32_t node_idx) {
         //------------------ step-zero throw already emitted above; no loop to emit
     } else if (native_for) {
         if (counter_is_int) {
-            if (step_known_positive) {
+            bool _cs_fast_here = _cs_if != 0xFFFFFFFF && _cs_affine && step_known_positive && !state.cmp_swap_arr.empty();
+            if (_cs_fast_here) {
+                out << "bool _cscleanL" << node_idx << " = false;\n";
+                out << "if (st_" << node_idx << " > 0 && s_" << node_idx << " >= 1 && l_" << node_idx << " >= s_" << node_idx
+                    << " && l_" << node_idx << " <= INT64_C(9223372036854775807) - " << _cs_maxoff << ") {\n";
+                out << "int64_t _cclo" << node_idx << " = s_" << node_idx << " + " << _cs_minoff << ";\n";
+                out << "int64_t _cchi" << node_idx << " = l_" << node_idx << " + " << _cs_maxoff << ";\n";
+                out << "if (static_cast<size_t>(_cchi" << node_idx << ") <= _csszL" << node_idx << ") {\n";
+                out << "_cscleanL" << node_idx << " = ::clx_validate_types_range(reinterpret_cast<const uint8_t*>(_cstypL"
+                    << node_idx << "), static_cast<size_t>(_cclo" << node_idx << " - 1), static_cast<size_t>(_cchi" << node_idx
+                    << " - _cclo" << node_idx << " + 1), static_cast<uint8_t>(clx::ValueType::Int64), static_cast<uint8_t>(clx::ValueType::Int64));\n}\n}\n";
+            }
+            if (_cs_fast_here) {
+                out << "if (_cscleanL" << node_idx << ") {\n";
                 out << "for (int64_t i_val = s_" << node_idx << "; i_val <= l_" << node_idx << "; i_val += st_"
                     << node_idx << ") {\n";
+                emit_for_body(true, true);
+                out << "}\n} else {\n";
+                out << "for (int64_t i_val = s_" << node_idx << "; i_val <= l_" << node_idx << "; i_val += st_"
+                    << node_idx << ") {\n";
+                emit_for_body(true, false);
+                out << "}\n}\n";
+            } else if (step_known_positive) {
+                out << "for (int64_t i_val = s_" << node_idx << "; i_val <= l_" << node_idx << "; i_val += st_"
+                    << node_idx << ") {\n";
+                emit_for_body(true);
+                out << "}\n";
             } else {
                 out << "for (int64_t i_val = s_" << node_idx << "; i_val >= l_" << node_idx << "; i_val += st_"
                     << node_idx << ") {\n";
+                emit_for_body(true);
+                out << "}\n";
             }
-            emit_for_body(true);
-            out << "}\n";
         } else if (step_known_positive) {
             out << "for (double i_val = s_" << node_idx << "; i_val <= l_" << node_idx << "; i_val += st_" << node_idx
                 << ") {\n";
@@ -543,6 +618,7 @@ void CodeEmitter::emitForStatement(const ASTNode &node, uint32_t node_idx) {
     state.cmp_swap_typ = std::move(_saved_cs_typ);
     state.cmp_swap_sz = std::move(_saved_cs_sz);
     state.cmp_swap_cap = std::move(_saved_cs_cap);
+    state.cmp_swap_fast_loop = _saved_cs_fast;
     restore_loop_table_hoists(_added_ht);
     out << "}\n";
 }

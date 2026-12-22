@@ -22,7 +22,7 @@
 namespace clx {
 
 //------------------ FlowUse: how the value of an expression is consumed
-enum class FlowUse : uint8_t { Value, Numeric, Store, Key, Bad };
+enum class FlowUse : uint8_t { Value, Numeric, Compare, Store, Key, Bad };
 
 //------------------ FlowScan: value sources and array candidates for the numeric-flow fixpoint
 struct FlowScan {
@@ -35,6 +35,9 @@ struct FlowScan {
     std::set<std::string> decl_int;
     //------------------ params: function parameter names, which can shadow a local of the same name
     std::set<std::string> params;
+    std::set<std::string> numeric_params;
+    std::set<std::string> bad_params;
+    std::set<std::string> key_locals;
     //------------------ decl_count: how many single-name declarations a name has
     std::map<std::string, int> decl_count;
     //------------------ multi_decl: names declared in a multi-name or multi-value local declaration
@@ -102,6 +105,9 @@ static void flow_expr(const ASTContext &ctx, FlowScan &sc, uint32_t idx, FlowUse
         if (tb < ctx.nodes.size() && ctx.nodes[tb].type == NodeType::Identifier) {
             std::string nm(ctx.nodes[tb].as.ident.name, ctx.nodes[tb].as.ident.length);
             if (sc.arrays.count(nm)) {
+                uint32_t ku = flow_unwrap(ctx, key);
+                if (ku < ctx.nodes.size() && ctx.nodes[ku].type == NodeType::Identifier)
+                    sc.key_locals.insert(std::string(ctx.nodes[ku].as.ident.name, ctx.nodes[ku].as.ident.length));
                 if (use == FlowUse::Value || use == FlowUse::Bad)
                     sc.bad_read[nm] = true;
                 if (flow_key_is_nonnum(ctx, sc, key, 0))
@@ -116,16 +122,24 @@ static void flow_expr(const ASTContext &ctx, FlowScan &sc, uint32_t idx, FlowUse
     }
     case NodeType::Identifier: {
         std::string nm(n.as.ident.name, n.as.ident.length);
+        if (use == FlowUse::Key)
+            sc.key_locals.insert(nm);
         if (sc.arrays.count(nm))
             sc.bad_array.insert(nm);
+        if (sc.params.count(nm)) {
+            if (use == FlowUse::Numeric)
+                sc.numeric_params.insert(nm);
+            else if (use == FlowUse::Value || use == FlowUse::Bad || use == FlowUse::Store)
+                sc.bad_params.insert(nm);
+        }
         return;
     }
     case NodeType::BinaryOp: {
         int op = n.as.bin_op.op;
         bool numeric = (op >= static_cast<int>(BinaryOp::Add) && op <= static_cast<int>(BinaryOp::Div))
-            || (op >= static_cast<int>(BinaryOp::Mod) && op <= static_cast<int>(BinaryOp::Shr))
-            || (op >= static_cast<int>(BinaryOp::Eq) && op <= static_cast<int>(BinaryOp::Ne));
-        FlowUse cu = numeric ? FlowUse::Numeric : FlowUse::Bad;
+            || (op >= static_cast<int>(BinaryOp::Mod) && op <= static_cast<int>(BinaryOp::Shr));
+        bool compare = (op >= static_cast<int>(BinaryOp::Eq) && op <= static_cast<int>(BinaryOp::Ne));
+        FlowUse cu = numeric ? FlowUse::Numeric : (compare ? FlowUse::Compare : FlowUse::Bad);
         flow_expr(ctx, sc, n.as.bin_op.left, cu);
         flow_expr(ctx, sc, n.as.bin_op.right, cu);
         return;
@@ -433,6 +447,8 @@ static bool flow_num_expr(const ASTContext &ctx, const FlowScan &sc, const std::
     }
     case NodeType::Identifier: {
         std::string nm(n.as.ident.name, n.as.ident.length);
+        if (sc.params.count(nm))
+            return sc.numeric_params.count(nm) > 0 && !sc.bad_params.count(nm);
         return locals.count(nm) > 0 || sc.loop_numbers.count(nm) > 0;
     }
     case NodeType::TableAccess: {
@@ -564,7 +580,24 @@ void pass_numeric_flow(const ASTContext &ctx, AnalysisState &state, uint32_t roo
         std::set<std::string> nl;
         std::set<std::string> na;
         for (const auto &kv : sc.local_vals) {
-            if (all_vals(kv.second, [&](uint32_t v) { return flow_num_expr(ctx, sc, locals, arrays, v, 0); }))
+            if (all_vals(kv.second, [&](uint32_t v) { return flow_num_expr(ctx, sc, locals, arrays, v, 0); })) {
+                nl.insert(kv.first);
+                continue;
+            }
+            if (!sc.key_locals.count(kv.first))
+                continue;
+            std::set<std::string> trial = locals;
+            trial.insert(kv.first);
+            if (!all_vals(kv.second, [&](uint32_t v) { return flow_num_expr(ctx, sc, trial, arrays, v, 0); }))
+                continue;
+            bool has_base = false;
+            for (uint32_t v : kv.second) {
+                if (flow_num_expr(ctx, sc, locals, arrays, v, 0)) {
+                    has_base = true;
+                    break;
+                }
+            }
+            if (has_base)
                 nl.insert(kv.first);
         }
         for (const auto &nm : arrays) {
@@ -602,7 +635,24 @@ void pass_numeric_flow(const ASTContext &ctx, AnalysisState &state, uint32_t roo
         for (const auto &kv : sc.local_vals) {
             if (!locals.count(kv.first))
                 continue;
-            if (all_vals(kv.second, [&](uint32_t v) { return flow_int_expr(ctx, sc, int_locals, int_arrays, v, 0); }))
+            if (all_vals(kv.second, [&](uint32_t v) { return flow_int_expr(ctx, sc, int_locals, int_arrays, v, 0); })) {
+                nl.insert(kv.first);
+                continue;
+            }
+            if (!sc.key_locals.count(kv.first))
+                continue;
+            std::set<std::string> trial = int_locals;
+            trial.insert(kv.first);
+            if (!all_vals(kv.second, [&](uint32_t v) { return flow_int_expr(ctx, sc, trial, int_arrays, v, 0); }))
+                continue;
+            bool has_base = false;
+            for (uint32_t v : kv.second) {
+                if (flow_int_expr(ctx, sc, int_locals, int_arrays, v, 0)) {
+                    has_base = true;
+                    break;
+                }
+            }
+            if (has_base)
                 nl.insert(kv.first);
         }
         for (const auto &nm : arrays) {

@@ -374,6 +374,8 @@ std::string CodeEmitter::int_value_expr(uint32_t expr_idx, int depth, bool *ok) 
                         if (ok)
                             *ok = true;
                         std::string ln = "l_" + std::string(an);
+                        if (int_flag_expr(key_idx, 0) == "true")
+                            return ln + "[clx::pure_array_index_i(L, " + kv + ", " + ln + ".size())]";
                         return ln + "[clx::pure_array_index(L, static_cast<double>(" + kv + "), " + ln + ".size())]";
                     }
                 }
@@ -486,11 +488,35 @@ std::string CodeEmitter::numeric_key_expr(uint32_t key_idx, std::string_view kd)
 
 //------------------ int_key_expr: exact int64 text for a key known to be an integer, or an empty string. A local with a runtime int flag is not known to be an integer: its int shadow is 0 when the flag is off, so only a key whose flag is statically true may index a slot directly.
 std::string CodeEmitter::int_key_expr(uint32_t key_idx) {
-    if (int_flag_expr(key_idx, 0) != "true")
+    if (int_flag_expr(key_idx, 0) != "true" && !clx::is_purely_integer_expr(ctx, state, key_idx))
         return std::string();
     bool ok = false;
     std::string iv = int_value_expr(key_idx, 0, &ok);
     return ok ? iv : std::string();
+}
+
+//------------------ emit_pure_array_index: emit the 1-based index expression for a promoted numeric array read
+void CodeEmitter::emit_pure_array_index(std::string_view table_name, uint32_t key_idx) {
+    std::string iv = int_key_expr(key_idx);
+    if (!iv.empty()) {
+        out << "clx::pure_array_index_i(L, " << iv << ", l_" << table_name << ".size())";
+        return;
+    }
+    out << "clx::pure_array_index(L, static_cast<double>(";
+    emit_native(key_idx);
+    out << "), l_" << table_name << ".size())";
+}
+
+//------------------ emit_pure_array_write_index: emit the 0-based index expression for a promoted numeric array write
+void CodeEmitter::emit_pure_array_write_index(uint32_t key_idx) {
+    std::string iv = int_key_expr(key_idx);
+    if (!iv.empty()) {
+        out << "clx::pure_array_write_index_i(L, " << iv << ")";
+        return;
+    }
+    out << "clx::pure_array_write_index(L, static_cast<double>(";
+    emit_native(key_idx);
+    out << "))";
 }
 
 //------------------ unboxed_arg_ok: argument whose double, int-flag and int-shadow are exact without boxing
