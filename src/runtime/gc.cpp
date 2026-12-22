@@ -1317,6 +1317,7 @@ void LState::gc_sweep_strings() {
     size_t kept = 0;
     size_t live = 0;
     size_t reclaimed = 0;
+    bool removed_any = false;
     uint32_t epoch = static_cast<uint32_t>(gc_epoch) & 0x7Fu;
     for (size_t i = 0; i < old_cap; ++i) {
         const char *b = pool.slots[i].baked;
@@ -1365,6 +1366,7 @@ void LState::gc_sweep_strings() {
         if (mark == 0 && !gc_no_string_grace)
             keep = true;
         if (!keep) {
+            removed_any = true;
             uint32_t len = clx_string_header_word(b, 8);
             if (clx_string_flags(b) & CLX_STRING_FLAG_CHARGED)
                 reclaimed += static_cast<size_t>(len) + 32;
@@ -1387,6 +1389,11 @@ void LState::gc_sweep_strings() {
     pool.image_only = false;
     pool.live_bytes = live;
     pool.clear_short_cache();
+    if (removed_any) {
+        clx_chain_epoch++;
+        std::memset(clx_shape_lookup_cache, 0, sizeof(clx_shape_lookup_cache));
+        std::memset(shape_transition_cache, 0, sizeof(shape_transition_cache));
+    }
     if (reclaimed > allocated_bytes)
         allocated_bytes = 0;
     else
