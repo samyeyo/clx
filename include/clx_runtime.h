@@ -1082,7 +1082,6 @@ struct LTableFieldSite {
 static_assert(sizeof(LTableFieldSite) == 32, "LTableFieldSite must stay 32 bytes");
 
 struct LTableInlineCache {
-    uint64_t key_payload = 0;
     uint32_t entry_idx = 0;
     uint32_t table_ver = 0;
 };
@@ -1407,12 +1406,12 @@ CLX_INLINE LTable *tbl_metatable(const LTable *t) {
 uint64_t next_table_ext_id();
 
 extern thread_local LState *clx_current_L;
-LTableExt *tbl_alloc_ext_slow();
+LTableExt *tbl_alloc_ext_slow(size_t hash_capacity = 0);
 //------------------ table_ext_reset_reuse: clear one table life's hash and lookup caches before a recycled owner reuses it
 void table_ext_reset_reuse(LTableExt *ex, bool reset_meta);
-CLX_INLINE LTableExt *tbl_ensure_ext(LTable *t) {
+CLX_INLINE LTableExt *tbl_ensure_ext(LTable *t, size_t hash_capacity = 0) {
     if (t->ext == nullptr)
-        t->ext = tbl_alloc_ext_slow();
+        t->ext = tbl_alloc_ext_slow(hash_capacity);
     return t->ext;
 }
 
@@ -2115,6 +2114,9 @@ struct LThread : public LHeader {
     void *luaapi = nullptr;
     //---------- top_root: this thread's root-frame chain head; empty while the thread is running (the head lives in LState)
     RootRange *top_root = nullptr;
+    //------------------ fast_jmp_buf: per-thread pcall state, stashed on every coroutine switch
+    std::jmp_buf *fast_jmp_buf = nullptr;
+    int fast_unwind_block = 0;
 #if defined(_WIN32)
     LPVOID fiber;
     //------------------ stack_low: this fiber's own stack-overflow threshold, installed in LState on a switch
@@ -3503,12 +3505,26 @@ CLX_INLINE_HOT size_t pure_array_index(LState *L, double key, size_t size) {
     return i - 1;
 }
 
+//------------------ pure_array_index_i: exact integer key into a promoted numeric array
+CLX_INLINE_HOT size_t pure_array_index_i(LState *L, int64_t key, size_t size) {
+    if ((static_cast<uint64_t>(key) - 1) >= size) [[unlikely]]
+        pure_array_bounds_error(L);
+    return static_cast<size_t>(key - 1);
+}
+
 //------------------ pure_array_write_index: a write may grow the array, so only the lower bound is checked
 CLX_INLINE_HOT size_t pure_array_write_index(LState *L, double key) {
     size_t i = static_cast<size_t>(key);
     if (static_cast<double>(i) != key || i < 1) [[unlikely]]
         pure_array_bounds_error(L);
     return i - 1;
+}
+
+//------------------ pure_array_write_index_i: exact integer write key for a promoted numeric array
+CLX_INLINE_HOT size_t pure_array_write_index_i(LState *L, int64_t key) {
+    if (key < 1) [[unlikely]]
+        pure_array_bounds_error(L);
+    return static_cast<size_t>(key - 1);
 }
 
 //------------------ CLX_ARENA_DEFAULT_FIELDS: least capacity a per-function arena table gets
@@ -4852,7 +4868,7 @@ CLX_INLINE_HOT LValue table_get(LState *L, const LValue &obj, const LValue &key,
             }
         } else if (key.type == ValueType::Int64) {
             int64_t idx = key.val.payload.i64;
-            if (static_cast<uint64_t>(idx - 1) < t->array_size) {
+            if ((static_cast<uint64_t>(idx) - 1) < t->array_size) {
                 LValue direct(t->array[idx - 1], t->array_types[idx - 1]);
                 if (direct.type != ValueType::Nil)
                     return direct;
@@ -4860,7 +4876,7 @@ CLX_INLINE_HOT LValue table_get(LState *L, const LValue &obj, const LValue &key,
         } else if (key.type == ValueType::Double) {
             double d = key.val.payload.f64;
             int64_t idx = static_cast<int64_t>(d);
-            if (d == static_cast<double>(idx) && static_cast<uint64_t>(idx - 1) < t->array_size) {
+            if (d == static_cast<double>(idx) && (static_cast<uint64_t>(idx) - 1) < t->array_size) {
                 LValue direct(t->array[idx - 1], t->array_types[idx - 1]);
                 if (direct.type != ValueType::Nil)
                     return direct;
@@ -4882,7 +4898,7 @@ CLX_INLINE_HOT LValue table_get(LState *L, const LValue &obj, const LValue &key,
         if (ex) {
             uint32_t ic_idx = table_ic_index(key);
             LTableInlineCache &_ic = ex->ic[ic_idx];
-            if (_ic.key_payload == key.val.payload.u64 && _ic.table_ver == ex->hash_version
+            if (_ic.table_ver == ex->hash_version
                 && _ic.entry_idx < ex->hash_size) {
                 HashEntry &_e = ex->entries[_ic.entry_idx];
                 //------------------ a deleted key leaves a tombstone in its slot: the cached entry holds
@@ -5324,10 +5340,10 @@ CLX_INLINE void table_set(LState *L, const LValue &obj, const LValue &key, const
         if (key.type == ValueType::Int64) {
             int64_t k = key.val.payload.i64;
             //------------------ stock stores raw only for a key the table already holds; an absent slot must reach __newindex
-            if (static_cast<uint64_t>(k - 1) < t->array_cap
+            if ((static_cast<uint64_t>(k) - 1) < t->array_cap
                 && (t->array_types[k - 1] != Nil || !table_has_newindex(L, t))) {
                 gc_barrier_table(L, t, val);
-                if (static_cast<uint64_t>(k - 1) > t->array_size)
+                if ((static_cast<uint64_t>(k) - 1) > t->array_size)
                     table_fill_gap(t, t->array_size, static_cast<size_t>(k) - 1);
                 t->array[k - 1] = val.val;
                 t->array_types[k - 1] = val.type;
@@ -5339,10 +5355,10 @@ CLX_INLINE void table_set(LState *L, const LValue &obj, const LValue &key, const
         } else if (key.type == ValueType::Double) {
             double d = key.val.payload.f64;
             int64_t idx = static_cast<int64_t>(d);
-            if (d == static_cast<double>(idx) && static_cast<uint64_t>(idx - 1) < t->array_cap
+            if (d == static_cast<double>(idx) && (static_cast<uint64_t>(idx) - 1) < t->array_cap
                 && (t->array_types[idx - 1] != Nil || !table_has_newindex(L, t))) {
                 gc_barrier_table(L, t, val);
-                if (static_cast<uint64_t>(idx - 1) > t->array_size)
+                if ((static_cast<uint64_t>(idx) - 1) > t->array_size)
                     table_fill_gap(t, t->array_size, static_cast<size_t>(idx) - 1);
                 t->array[idx - 1] = val.val;
                 t->array_types[idx - 1] = val.type;
@@ -5422,26 +5438,58 @@ CLX_INLINE LValue table_get_int(LState *L, const LValue &obj, size_t idx) {
     return LValue();
 }
 
+//------------------ table_get_array_slot_slow: cold lookup for nil slots, out-of-range keys, hash values and __index
+CLX_INLINE_COLD LValue table_get_array_slot_slow(LState *L, LTable *t, size_t idx) {
+    return table_get_int(L, LValue(ValueType::Table, t), idx);
+}
+
+CLX_INLINE_COLD LValue table_get_array_slot_slow(LState *L, LTable *t, const LValue &key) {
+    return table_get(L, LValue(ValueType::Table, t), key);
+}
+
 //------------------ Array-slot read for generated code: a present value is returned directly, a nil
 //------------------ slot continues into the hash part and __index instead of ending the lookup
 CLX_INLINE_HOT LValue table_get_array_slot(LState *L, LTable *t, size_t idx) {
-    if (idx - 1 < t->array_size) {
+    if (idx - 1 < t->array_size) [[likely]] {
         LValue direct(t->array[idx - 1], t->array_types[idx - 1]);
-        if (direct.type != ValueType::Nil)
+        if (direct.type != ValueType::Nil) [[likely]]
             return direct;
     }
-    return table_get_int(L, LValue(ValueType::Table, t), idx);
+    return table_get_array_slot_slow(L, t, idx);
 }
 
 //------------------ Array-slot read with the original key kept for the fallback, so a key that is not a
 //------------------ positive integer (a fractional or huge number) is still looked up as itself
 CLX_INLINE_HOT LValue table_get_array_slot(LState *L, LTable *t, size_t idx, const LValue &key) {
-    if (idx - 1 < t->array_size) {
+    if (idx - 1 < t->array_size) [[likely]] {
         LValue direct(t->array[idx - 1], t->array_types[idx - 1]);
-        if (direct.type != ValueType::Nil)
+        if (direct.type != ValueType::Nil) [[likely]]
             return direct;
     }
-    return table_get(L, LValue(ValueType::Table, t), key);
+    return table_get_array_slot_slow(L, t, key);
+}
+
+//------------------ table_get_array_number: numeric array read for generated arithmetic, avoiding an LValue box
+CLX_INLINE_HOT double table_get_array_number(LState *L, LTable *t, size_t idx, const LValue &key) {
+    if (idx - 1 < t->array_size) [[likely]] {
+        ValueType ty = t->array_types[idx - 1];
+        if (ty == ValueType::Int64) [[likely]]
+            return static_cast<double>(t->array[idx - 1].payload.i64);
+        if (ty == ValueType::Double) [[likely]]
+            return t->array[idx - 1].payload.f64;
+    }
+    return table_get_array_slot_slow(L, t, key).as_number();
+}
+
+CLX_INLINE_HOT double table_get_array_number(LState *L, LTable *t, size_t idx) {
+    if (idx - 1 < t->array_size) [[likely]] {
+        ValueType ty = t->array_types[idx - 1];
+        if (ty == ValueType::Int64) [[likely]]
+            return static_cast<double>(t->array[idx - 1].payload.i64);
+        if (ty == ValueType::Double) [[likely]]
+            return t->array[idx - 1].payload.f64;
+    }
+    return table_get_array_slot_slow(L, t, idx).as_number();
 }
 
 //------------------ table_has_newindex: the metatable defines __newindex, so an absent key must not take the raw store
@@ -5454,10 +5502,10 @@ CLX_INLINE_HOT bool table_has_newindex(LState *L, const LTable *t) {
         return false;
     LValue ni = mt->gettable(L->str_newindex);
     if (ni.type == ValueType::Nil) {
-        if (!ex)
-            ex = tbl_ensure_ext(mt);
-        ex->newindex_absent = 1;
-        ex->newindex_ver = mt->prop_version;
+        if (ex) {
+            ex->newindex_absent = 1;
+            ex->newindex_ver = mt->prop_version;
+        }
         return false;
     }
     if (ex)
@@ -5536,7 +5584,7 @@ CLX_INLINE_HOT void table_set_direct(LState *L, const LValue &obj, const LValue 
         if (val.type != ValueType::Nil && ex && ex->hash_size > 0) {
             uint32_t ic_idx = table_ic_index(key);
             LTableInlineCache &_ic = ex->ic[ic_idx];
-            if (_ic.key_payload == key.val.payload.u64 && _ic.table_ver == ex->hash_version
+            if (_ic.table_ver == ex->hash_version
                 && _ic.entry_idx < ex->hash_size) {
                 HashEntry &_e = ex->entries[_ic.entry_idx];
                 if (_e.ktype != ValueType::Nil && _e.vtype != ValueType::Nil

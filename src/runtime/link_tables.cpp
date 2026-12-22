@@ -226,7 +226,7 @@ bool table_shape_key_eq(const LTableShape *shape, const LValue &key) {
     return false;
 }
 
-LTableExt *tbl_alloc_ext_slow() {
+LTableExt *tbl_alloc_ext_slow(size_t) {
     return new LTableExt();
 }
 

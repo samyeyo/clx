@@ -399,8 +399,8 @@ CLX_INLINE LValue raw_get_i(LState* L, const LValue& table, int64_t idx)
 CLX_INLINE void raw_set_i(LState* L, const LValue& table, int64_t idx, const LValue& val)
 {
     LTable* t = check_table(L, table);
-    if (static_cast<uint64_t>(idx - 1) < t->array_cap) {
-        if (static_cast<uint64_t>(idx - 1) > t->array_size) {
+    if ((static_cast<uint64_t>(idx) - 1) < t->array_cap) {
+        if ((static_cast<uint64_t>(idx) - 1) > t->array_size) {
             for (size_t j = t->array_size; j < static_cast<size_t>(idx) - 1; ++j) {
                 t->array[j] = TValue();
                 t->array_types[j] = Nil;

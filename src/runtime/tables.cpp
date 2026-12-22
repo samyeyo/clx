@@ -146,7 +146,7 @@ void table_ext_reset_reuse(LTableExt *ex, bool reset_meta) {
 }
 
 //------------------ tbl_alloc_ext_slow: take a detached ext from the state free list (or allocate one) and reset every per-table-life field; a recycled hash block stays allocated and is cleared lazily
-LTableExt *tbl_alloc_ext_slow() {
+LTableExt *tbl_alloc_ext_slow(size_t hash_capacity) {
     LState *L = clx_current_L;
     LTableExt *ex = nullptr;
     if (L && L->free_exts) {
@@ -156,6 +156,11 @@ LTableExt *tbl_alloc_ext_slow() {
             __builtin_prefetch(L->free_exts, 1, 3);
     } else {
         ex = new LTableExt();
+    }
+    if (ex->entries && !ex->hash_inline && hash_capacity <= LTABLE_INLINE_HASH) {
+        table_free_hash(ex->entries, ex->hash_bitmap);
+        ex->hash_size = 0;
+        ex->hash_stale_cap = 0;
     }
     HashEntry *entries = ex->entries;
     if (entries) {
@@ -302,13 +307,13 @@ LValue table_get_slow(LState *L, const LValue &obj, const LValue &key, LTableFie
         LTable *t = static_cast<LTable *>(obj.as_pointer());
         if (key.type == ValueType::Int64) {
             int64_t idx = key.val.payload.i64;
-            if (static_cast<uint64_t>(idx - 1) < t->array_size) {
+            if ((static_cast<uint64_t>(idx) - 1) < t->array_size) {
                 direct = LValue(t->array[idx - 1], t->array_types[idx - 1]);
             }
         } else if (key.type == ValueType::Double) {
             double d = key.val.payload.f64;
             int64_t idx = static_cast<int64_t>(d);
-            if (d == static_cast<double>(idx) && static_cast<uint64_t>(idx - 1) < t->array_size) {
+            if (d == static_cast<double>(idx) && (static_cast<uint64_t>(idx) - 1) < t->array_size) {
                 direct = LValue(t->array[idx - 1], t->array_types[idx - 1]);
             }
         }
@@ -435,7 +440,7 @@ static void table_hash_restore(LTableExt *ex) {
 void LTable::resize_hash(size_t new_size) {
     new_size = next_pow2(new_size);
 
-    LTableExt *ex = tbl_ensure_ext(this);
+    LTableExt *ex = tbl_ensure_ext(this, new_size);
     if (ex->hash_stale_cap) {
         const size_t hb_before = table_heap_bytes(this);
         table_hash_restore(ex);
@@ -584,12 +589,12 @@ void LTable::materialize_props() {
 LValue LTable::gettable(const LValue &key) {
     if (key.type == Int64) {
         int64_t idx = key.as_integer();
-        if (static_cast<uint64_t>(idx - 1) < array_size)
+        if ((static_cast<uint64_t>(idx) - 1) < array_size)
             return LValue(array[idx - 1], array_types[idx - 1]);
     } else if (key.type == Double) {
         double d = key.as_number();
         int64_t idx = static_cast<int64_t>(d);
-        if (d == static_cast<double>(idx) && static_cast<uint64_t>(idx - 1) < array_size)
+        if (d == static_cast<double>(idx) && (static_cast<uint64_t>(idx) - 1) < array_size)
             return LValue(array[idx - 1], array_types[idx - 1]);
     }
     if (key.type == ValueType::String) {
@@ -609,7 +614,7 @@ LValue LTable::gettable(const LValue &key) {
         return LValue();
     uint32_t ic_idx = table_ic_index(key);
     auto &_ic = ex->ic[ic_idx];
-    if (_ic.key_payload == key.val.payload.u64 && _ic.table_ver == ex->hash_version && _ic.entry_idx < ex->hash_size) {
+    if (_ic.table_ver == ex->hash_version && _ic.entry_idx < ex->hash_size) {
         HashEntry &_e = ex->entries[_ic.entry_idx];
         //------------------ a tombstone (deleted key) holds no value: report the miss so the caller keeps
         //------------------ probing and, for a metatabled table, still reaches __index
@@ -627,7 +632,6 @@ LValue LTable::gettable(const LValue &key) {
             //------------------ only a live entry is worth caching: a deleted key's slot would make every
             //------------------ later read take the cached-hit branch only to reject it again
             if (e.vtype != Nil) {
-                _ic.key_payload = key.val.payload.u64;
                 _ic.entry_idx = static_cast<uint32_t>(h);
                 _ic.table_ver = ex->hash_version;
             }
@@ -653,7 +657,6 @@ LValue LTable::gettable_after_ic_miss(const LValue &key, uint32_t *out_hash_slot
             if (e.vtype != Nil) {
                 uint32_t ic_idx = table_ic_index(key);
                 LTableInlineCache &_ic = ex->ic[ic_idx];
-                _ic.key_payload = key.val.payload.u64;
                 _ic.entry_idx = static_cast<uint32_t>(h);
                 _ic.table_ver = ex->hash_version;
             }
@@ -832,8 +835,8 @@ void LTable::settable(const LValue &key, const LValue &val) {
 
     if (key.type == Int64) {
         int64_t idx = key.as_integer();
-        if (static_cast<uint64_t>(idx - 1) < array_cap) {
-            if (static_cast<uint64_t>(idx - 1) > array_size)
+        if ((static_cast<uint64_t>(idx) - 1) < array_cap) {
+            if ((static_cast<uint64_t>(idx) - 1) > array_size)
                 table_fill_gap(this, array_size, static_cast<size_t>(idx) - 1);
             array[idx - 1] = val.val;
             array_types[idx - 1] = val.type;
@@ -855,8 +858,8 @@ void LTable::settable(const LValue &key, const LValue &val) {
         double d = key.as_number();
         int64_t idx = static_cast<int64_t>(d);
         if (d == static_cast<double>(idx)) {
-        if (static_cast<uint64_t>(idx - 1) < array_cap) {
-            if (static_cast<uint64_t>(idx - 1) > array_size)
+        if ((static_cast<uint64_t>(idx) - 1) < array_cap) {
+            if ((static_cast<uint64_t>(idx) - 1) > array_size)
                 table_fill_gap(this, array_size, static_cast<size_t>(idx) - 1);
             array[idx - 1] = val.val;
             array_types[idx - 1] = val.type;
@@ -911,7 +914,7 @@ void LTable::settable(const LValue &key, const LValue &val) {
     if (!ex || ex->hash_size == 0) {
         resize_hash(LTABLE_INLINE_HASH);
         ex = ext;
-    } else if ((ex->hash_count + ex->hash_tombs + 1) * 4 >= ex->hash_size * 3) {
+    } else if ((ex->hash_count + ex->hash_tombs + 1) * 4 > ex->hash_size * 3) {
         resize_hash(ex->hash_count >= ex->hash_size / 2 ? ex->hash_size * 2 : ex->hash_size);
         ex = ext;
     }
@@ -920,7 +923,7 @@ void LTable::settable(const LValue &key, const LValue &val) {
     {
         uint32_t ic_idx = table_ic_index(key);
         LTableInlineCache &_ic = ex->ic[ic_idx];
-        if (_ic.key_payload == key.val.payload.u64 && _ic.table_ver == ex->hash_version
+        if (_ic.table_ver == ex->hash_version
             && _ic.entry_idx < ex->hash_size) {
             HashEntry &_e = ex->entries[_ic.entry_idx];
             if (_e.ktype != Nil && _e.vtype != Nil && lvalue_eq_fast(LValue(_e.key, _e.ktype), key)) {
@@ -1048,7 +1051,7 @@ void LTable::op_direct(LState *L, const LValue &obj, const LValue &key, double a
             idx = t64;
     }
 
-    if (idx >= 1 && static_cast<uint64_t>(idx - 1) < array_size) {
+    if (idx >= 1 && (static_cast<uint64_t>(idx) - 1) < array_size) {
         LValue cur(array[idx - 1], array_types[idx - 1]);
         LValue nv;
         if (cur.type == ValueType::Nil) {
@@ -1230,8 +1233,7 @@ static void tbl_method_cache_fill(LTableExt *mex, const LValue &key, LTable *own
         //------------------ the same slot gettable() just filled: its probe index, not the method-cache one
         uint32_t ic_h = table_ic_index(key);
         LTableInlineCache &ic = oex->ic[ic_h];
-        if (ic.key_payload != key.val.payload.u64 || ic.table_ver != oex->hash_version
-            || ic.entry_idx >= oex->hash_size)
+        if (ic.table_ver != oex->hash_version || ic.entry_idx >= oex->hash_size)
             return;
         HashEntry &e = oex->entries[ic.entry_idx];
         if (e.ktype == ValueType::Nil || e.vtype == ValueType::Nil
@@ -1351,6 +1353,8 @@ LValue LTable::get_value_after_miss(LState *L, const LValue &key) {
     if (!mt)
         return LValue();
     LTableExt *mex = mt->ext;
+    if (!mex && tbl_index_of(L, mt).type == ValueType::Nil)
+        return LValue();
     if (!mex && key.type == ValueType::String)
         mex = tbl_ensure_ext(mt);
     return get_value_after_miss_cached(L, key, mex);

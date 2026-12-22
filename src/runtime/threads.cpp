@@ -68,6 +68,10 @@ static inline void coro_switch_to(LThread *from, LThread *to) {
     //------------------ the stack-limit check follows the stack being entered; the caller's threshold is restored on the way back
     LState *Ls = to->state;
     char *saved_low = Ls->stack_low;
+    from->fast_jmp_buf = Ls->fast_jmp_buf;
+    from->fast_unwind_block = Ls->fast_unwind_block;
+    Ls->fast_jmp_buf = to->fast_jmp_buf;
+    Ls->fast_unwind_block = to->fast_unwind_block;
 #if defined(_WIN32)
     Ls->stack_low = to->stack_low;
 #else
@@ -81,6 +85,8 @@ static inline void coro_switch_to(LThread *from, LThread *to) {
     swapcontext(&from->ctx, &to->ctx);
 #endif
     Ls->stack_low = saved_low;
+    Ls->fast_jmp_buf = from->fast_jmp_buf;
+    Ls->fast_unwind_block = from->fast_unwind_block;
 }
 
 static void fiber_entry_impl(LThread *t) {
@@ -200,6 +206,8 @@ LValue create_thread(LState *L, const LValue &func, double stack_size) {
     t->caller = nullptr;
     t->status = THREAD_SUSPENDED;
     t->top_root = nullptr;
+    t->fast_jmp_buf = nullptr;
+    t->fast_unwind_block = 0;
     t->started = false;
     t->marked = 0;
     t->age = AGE_YOUNG;
