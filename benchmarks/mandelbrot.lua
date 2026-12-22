@@ -54,6 +54,6 @@ local function mandelbrot(N)
     end
 end
 
-N = N or 600
+N = N or 1200
 io.write(string.format("P4\n%d %d\n", N, N))
 mandelbrot(N)

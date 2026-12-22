@@ -17,6 +17,6 @@ local function distance_test(iterations)
     return total
 end
 
-print("Running 2,000,000 math.sqrt iterations...")
-local res = distance_test(8000000)
+print("Running 50,000,000 math.sqrt iterations...")
+local res = distance_test(50000000)
 print("Checksum: " .. tostring(res))

@@ -43,11 +43,14 @@ local subst = {
 
 local function countmatches(variant)
     local n = 0
-    variant:gsub("([^|]+)|?", function(pattern)
-        for _ in seq:gmatch(pattern) do
-            n = n + 1
-        end
-    end)
+    for _ = 1, 2 do
+        n = 0
+        variant:gsub("([^|]+)|?", function(pattern)
+            for _ in seq:gmatch(pattern) do
+                n = n + 1
+            end
+        end)
+    end
     return n
 end
 

@@ -21,6 +21,6 @@ local function bubble_sort(size)
     return t[1], t[size]
 end
 
-print("Bubble Sorting 2,000 elements (Worst Case)...")
-local first, last = bubble_sort(5000)
+print("Bubble Sorting 9,000 elements (Worst Case)...")
+local first, last = bubble_sort(9000)
 print("First: " .. tostring(first) .. " | Last: " .. tostring(last))

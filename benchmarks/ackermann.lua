@@ -8,6 +8,6 @@ local function ackermann(m, n)
     return ackermann(m - 1, ackermann(m, n - 1))
 end
 
-print("Calculating Ackermann(3, 8)...")
-local res = ackermann(3, 9)
+print("Calculating Ackermann(3, 10)...")
+local res = ackermann(3, 10)
 print("Result: " .. tostring(res))

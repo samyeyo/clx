@@ -5,6 +5,6 @@ local function fib(n)
     return fib(n - 1) + fib(n - 2)
 end
 
-print("Calculating Fibonacci(34)...")
-local res = fib(34)
+print("Calculating Fibonacci(36)...")
+local res = fib(36)
 print("Result: " .. tostring(res))

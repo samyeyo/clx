@@ -28,4 +28,7 @@ for i = 1, N do
 end
 
 local json = enc(t)
+for _ = 2, 9 do
+    json = enc(t)
+end
 print(#json)

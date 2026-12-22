@@ -82,6 +82,6 @@ local function Approximate(N)
     return math.sqrt(vBv/vv)
 end
 
-N = N or 500
+N = N or 900
 local res = Approximate(N)
 print(string.format("%0.9f", res))

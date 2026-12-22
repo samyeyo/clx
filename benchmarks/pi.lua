@@ -14,6 +14,6 @@ local function estimate_pi(iterations)
     return (inside / iterations) * 4.0
 end
 
-print("Monte Carlo Pi (1,000,000 iterations)...")
-local res = estimate_pi(4000000)
+print("Monte Carlo Pi (6,000,000 iterations)...")
+local res = estimate_pi(6000000)
 print("Result: " .. tostring(res))

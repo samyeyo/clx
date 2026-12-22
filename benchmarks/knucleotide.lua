@@ -36,12 +36,15 @@ end
 -- The particular iteration order, using a moving reading frame, is mandatory.
 --
 local function compute_freqs(seq, length)
-    local freqs = setmetatable({}, { __index = function() return 0 end })
     local n = #seq - length + 1
-    for f = 1, length do
-        for i = f, n, length do
-            local s = string.sub(seq, i, i+length-1)
-            freqs[s] = freqs[s] + 1
+    local freqs
+    for _ = 1, 2 do
+        freqs = setmetatable({}, { __index = function() return 0 end })
+        for f = 1, length do
+            for i = f, n, length do
+                local s = string.sub(seq, i, i+length-1)
+                freqs[s] = freqs[s] + 1
+            end
         end
     end
     return n, freqs
