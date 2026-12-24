@@ -101,16 +101,18 @@ clx --help                 # see all options
 
 ## Benchmarks
 
-On the `dev`branch, clx performs around 5.5x over Lua 5.5. Clx performs now in the same class as LuaJIT :
+Selected benchmark results from Linux x86-64:
+
 | Script | lua 5.5 | LuaJIT | clx `--fast` |
 |--------|---------|--------|--------------------------|
-| fib.lua | 0.330s (1.00x) | 0.061s (5.40x) | **0.020s (16.48x)** |
-| arraysum.lua | 0.333s (1.00x) | **0.097s (3.43x)** | 0.126s (2.64x) |
-| spectralnorm.lua | 0.339s (1.00x) | **0.021s (16.27x)** | 0.022s (15.32x) |
-| canada.lua | 0.337s (1.00x) | **0.128s (2.63x)** | 0.264s (1.27x) |
-| warmup.lua | **0.004s (1.00x)** | 0.008s (0.43x) | 0.005s (0.71x) |
+| fib.lua | 0.755s (1.00x) | 0.119s (6.34x) | **0.036s (20.97x)** |
+| arraysum.lua | 0.493s (1.00x) | 0.167s (2.95x) | **0.161s (3.06x)** |
+| spectralnorm.lua | 1.010s (1.00x) | **0.043s (23.49x)** | 0.052s (19.42x) |
+| canada.lua | 0.266s (1.00x) | **0.102s (2.61x)** | 0.143s (1.86x) |
+| knucleotide.lua | 0.213s (1.00x) | **0.122s (1.74x)** | 0.157s (1.35x) |
+| warmup.lua | 0.004s (1.00x) | 0.005s (0.80x) | **0.002s (2.00x)** |
 
-> Measured on an Intel® Core™ Ultra 5 125U CPU @ 4.30GHz · Windows 11 + WSL2 (Ubuntu 24.04) · GCC 15.2.0 · Average of 10 runs · clx `--fast` built with the portable baseline (`CLX_ARCH` unset)
+> Measured on an Intel® Core™ Ultra 5 125U CPU @ 4.30GHz · Linux (Ubuntu 24.04.5) · GCC 15.2.0 · Average of 10 runs · clx `--fast` built with AVX2 (`CLX_ARCH=avx2`)
 
 > Full benchmarks are available in **[clx benchmarks](./doc/benchmarks.md)**
 

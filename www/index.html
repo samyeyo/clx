@@ -1460,6 +1460,7 @@
                         <option value="bubble">bubble (Sort Algorithm)</option>
                         <option value="json">json (JSON Encoding)</option>
                         <option value="life">life (Conway's Game of Life)</option>
+                        <option value="lorem">lorem (Pattern Matching)</option>
                         <option value="mandelbrot">mandelbrot (Fractal Generation)</option>
                         <option value="fasta">fasta (Sequence Generation)</option>
                         <option value="coro">coro (Coroutine Overhead)</option>
@@ -3727,131 +3728,136 @@ std::string s = std::format(<span class="str">"{}"</span>, t);      <span class=
      // Per-platform benchmark datasets. The speedup factor is always relative
     // to Lua 5.5 measured on the same platform.
     const platformNotes = {
-        linux: 'Intel® Core™ Ultra 5 125U CPU @ 4.30GHz · Linux · GCC 15.2.0 · clx --fast (AVX2) · hyperfine · 10-run average · lower time is better',
+        linux: 'Intel® Core™ Ultra 5 125U CPU @ 4.30GHz · Linux (Ubuntu 24.04.5 under WSL2) · GCC 15.2.0 · clx --fast (AVX2) · hyperfine · 10-run average · lower time is better',
         arm64: 'Apple A18 Pro · macOS 26.6.2 (ARM64) · Apple clang 21.0.0 · clx --fast · hyperfine · 10-run average · lower time is better',
-        win64: 'Intel® Core™ Ultra 5 125U CPU @ 4.30GHz · Windows 11 · MSVC 19.50.35724 · clx --fast (AVX2) · benchmarks\\run.bat · 10-run average · lower time is better'
+        win64: 'Intel® Core™ Ultra 5 125U CPU @ 4.30GHz · Windows 11 · MSVC 19.50.35717 · clx --fast (SSE2) · benchmarks\\run.bat · 10-run average · lower time is better'
     };
 
     const benchmarkData = {
         linux: {
         "3ddist": [
-            { name: "clx", time: 0.020, factor: "15.60x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.056, factor: "5.57x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.312, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.107, factor: "19.21x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.249, factor: "8.26x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 2.056, factor: "1.00x", class: "red", winner: false }
         ],
         "ackermann": [
-            { name: "clx", time: 0.015, factor: "10.60x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.028, factor: "5.68x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.159, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.059, factor: "11.47x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.100, factor: "6.77x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.677, factor: "1.00x", class: "red", winner: false }
         ],
         "arraysum": [
-            { name: "clx", time: 0.096, factor: "2.68x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.082, factor: "3.13x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.257, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.161, factor: "3.06x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.167, factor: "2.95x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.493, factor: "1.00x", class: "red", winner: false }
         ],
         "binarytrees": [
-            { name: "clx", time: 0.109, factor: "2.69x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.150, factor: "1.95x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.293, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.106, factor: "3.19x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.180, factor: "1.88x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.338, factor: "1.00x", class: "red", winner: false }
         ],
         "bubble": [
-            { name: "clx", time: 0.026, factor: "9.46x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.011, factor: "22.36x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.246, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.222, factor: "3.82x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.029, factor: "29.21x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.847, factor: "1.00x", class: "red", winner: false }
         ],
         "canada": [
-            { name: "clx", time: 0.200, factor: "1.28x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.100, factor: "2.56x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.256, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.143, factor: "1.86x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.102, factor: "2.61x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.266, factor: "1.00x", class: "red", winner: false }
         ],
         "coro": [
-            { name: "clx", time: 0.389, factor: "1.15x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.170, factor: "2.62x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.446, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.302, factor: "1.54x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.184, factor: "2.52x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.464, factor: "1.00x", class: "red", winner: false }
         ],
         "fannkuchredux": [
-            { name: "clx", time: 1.521, factor: "1.26x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.378, factor: "5.07x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 1.915, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.338, factor: "5.98x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.417, factor: "4.84x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 2.020, factor: "1.00x", class: "red", winner: false }
         ],
         "fasta": [
-            { name: "clx", time: 0.121, factor: "1.63x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.068, factor: "2.90x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.197, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.080, factor: "3.27x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.086, factor: "3.05x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.262, factor: "1.00x", class: "red", winner: false }
         ],
         "fib": [
-            { name: "clx", time: 0.015, factor: "18.67x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.048, factor: "5.83x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.280, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.036, factor: "20.97x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.119, factor: "6.34x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.755, factor: "1.00x", class: "red", winner: false }
         ],
         "hashtable": [
-            { name: "clx", time: 0.350, factor: "2.21x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.263, factor: "2.95x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.775, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.375, factor: "2.32x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.319, factor: "2.72x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.869, factor: "1.00x", class: "red", winner: false }
         ],
         "json": [
-            { name: "clx", time: 0.020, factor: "15.50x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 1.648, factor: "0.19x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.310, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.058, factor: "29.31x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 16.124, factor: "0.11x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 1.700, factor: "1.00x", class: "red", winner: false }
         ],
         "knucleotide": [
-            { name: "clx", time: 0.086, factor: "1.13x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.065, factor: "1.49x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.097, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.157, factor: "1.35x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.122, factor: "1.74x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.213, factor: "1.00x", class: "red", winner: false }
         ],
         "life": [
-            { name: "clx", time: 0.035, factor: "7.89x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.039, factor: "7.08x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.276, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.100, factor: "4.38x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.080, factor: "5.47x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.438, factor: "1.00x", class: "red", winner: false }
+        ],
+        "lorem": [
+            { name: "clx", time: 0.127, factor: "2.76x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.232, factor: "1.51x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.351, factor: "1.00x", class: "red", winner: false }
         ],
         "mandelbrot": [
-            { name: "clx", time: 0.023, factor: "8.09x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.025, factor: "7.44x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.186, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.084, factor: "9.27x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.087, factor: "8.95x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.779, factor: "1.00x", class: "red", winner: false }
         ],
         "nbody": [
-            { name: "clx", time: 0.066, factor: "2.58x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.017, factor: "10.00x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.170, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.059, factor: "36.61x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.157, factor: "13.76x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 2.160, factor: "1.00x", class: "red", winner: false }
         ],
         "pi": [
-            { name: "clx", time: 0.075, factor: "3.68x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.135, factor: "2.04x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.276, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.119, factor: "3.62x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.218, factor: "1.98x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.431, factor: "1.00x", class: "red", winner: false }
         ],
         "ray": [
-            { name: "clx", time: 0.215, factor: "1.52x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.018, factor: "18.11x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.326, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.131, factor: "2.60x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.020, factor: "17.00x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.340, factor: "1.00x", class: "red", winner: false }
         ],
         "realworld": [
-            { name: "clx", time: 1.160, factor: "0.53x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.286, factor: "2.15x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.615, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.447, factor: "1.57x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.318, factor: "2.20x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.701, factor: "1.00x", class: "red", winner: false }
         ],
         "regexdna": [
-            { name: "clx", time: 0.042, factor: "1.31x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.047, factor: "1.17x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.055, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.074, factor: "1.20x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.083, factor: "1.07x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.089, factor: "1.00x", class: "red", winner: false }
         ],
         "sieve": [
-            { name: "clx", time: 0.207, factor: "1.51x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.152, factor: "2.05x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.312, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.202, factor: "1.81x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.168, factor: "2.18x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.366, factor: "1.00x", class: "red", winner: false }
         ],
         "skynet": [
-            { name: "clx", time: 0.151, factor: "2.31x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.147, factor: "2.37x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.349, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.151, factor: "2.42x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.156, factor: "2.35x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.366, factor: "1.00x", class: "red", winner: false }
         ],
         "spectralnorm": [
-            { name: "clx", time: 0.021, factor: "14.24x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.017, factor: "17.59x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.299, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.052, factor: "19.42x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.043, factor: "23.49x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 1.010, factor: "1.00x", class: "red", winner: false }
         ],
         "warmup": [
             { name: "clx", time: 0.002, factor: "2.00x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.004, factor: "1.00x", class: "yellow", winner: false },
+            { name: "LuaJIT", time: 0.005, factor: "0.80x", class: "yellow", winner: false },
             { name: "Lua 5.5", time: 0.004, factor: "1.00x", class: "red", winner: false }
         ]
         },
@@ -3980,124 +3986,129 @@ std::string s = std::format(<span class="str">"{}"</span>, t);      <span class=
         },
         win64: {
         "3ddist": [
-            { name: "clx", time: 0.074, factor: "4.58x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.090, factor: "3.78x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.341, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.358, factor: "8.20x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.492, factor: "5.97x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 2.936, factor: "1.00x", class: "red", winner: false }
         ],
         "ackermann": [
-            { name: "clx", time: 0.107, factor: "1.96x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.072, factor: "2.92x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.209, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.452, factor: "2.25x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.247, factor: "4.11x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 1.017, factor: "1.00x", class: "red", winner: false }
         ],
         "arraysum": [
-            { name: "clx", time: 0.126, factor: "2.16x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.138, factor: "1.98x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.273, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.289, factor: "2.19x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.341, factor: "1.86x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.633, factor: "1.00x", class: "red", winner: false }
         ],
         "binarytrees": [
-            { name: "clx", time: 0.229, factor: "2.06x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.195, factor: "2.41x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.471, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.322, factor: "1.93x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.279, factor: "2.24x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.623, factor: "1.00x", class: "red", winner: false }
         ],
         "bubble": [
-            { name: "clx", time: 0.067, factor: "4.48x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.058, factor: "5.19x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.301, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.208, factor: "6.53x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.177, factor: "7.66x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 1.355, factor: "1.00x", class: "red", winner: false }
         ],
         "canada": [
-            { name: "clx", time: 0.249, factor: "1.16x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.136, factor: "2.12x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.288, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.252, factor: "1.30x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.180, factor: "1.81x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.326, factor: "1.00x", class: "red", winner: false }
         ],
         "coro": [
-            { name: "clx", time: 0.698, factor: "6.45x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.218, factor: "20.67x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 4.499, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.782, factor: "7.72x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.286, factor: "21.09x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 6.036, factor: "1.00x", class: "red", winner: false }
         ],
         "fannkuchredux": [
-            { name: "clx", time: 1.288, factor: "1.40x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.412, factor: "4.37x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 1.801, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.587, factor: "3.38x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.480, factor: "4.14x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 1.988, factor: "1.00x", class: "red", winner: false }
         ],
         "fasta": [
-            { name: "clx", time: 0.233, factor: "6.91x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 1.314, factor: "1.23x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 1.612, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.240, factor: "7.32x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 1.576, factor: "1.12x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 1.760, factor: "1.00x", class: "red", winner: false }
         ],
         "fib": [
-            { name: "clx", time: 0.081, factor: "3.79x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.093, factor: "3.33x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.308, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.209, factor: "4.31x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.242, factor: "3.72x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.902, factor: "1.00x", class: "red", winner: false }
         ],
         "hashtable": [
-            { name: "clx", time: 0.398, factor: "2.38x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.327, factor: "2.90x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.947, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.506, factor: "2.33x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.501, factor: "2.35x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 1.178, factor: "1.00x", class: "red", winner: false }
         ],
         "json": [
-            { name: "clx", time: 0.066, factor: "9.73x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 2.037, factor: "0.32x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.645, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.183, factor: "30.81x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 18.890, factor: "0.30x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 5.626, factor: "1.00x", class: "red", winner: false }
         ],
         "knucleotide": [
-            { name: "clx", time: 0.125, factor: "1.11x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.097, factor: "1.43x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.138, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.361, factor: "0.85x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.265, factor: "1.16x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.306, factor: "1.00x", class: "red", winner: false }
         ],
         "life": [
-            { name: "clx", time: 0.131, factor: "2.31x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.100, factor: "3.01x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.302, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.398, factor: "1.27x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.164, factor: "3.08x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.505, factor: "1.00x", class: "red", winner: false }
+        ],
+        "lorem": [
+            { name: "clx", time: 0.199, factor: "2.11x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.325, factor: "1.29x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.420, factor: "1.00x", class: "red", winner: false }
         ],
         "mandelbrot": [
-            { name: "clx", time: 0.074, factor: "3.49x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.114, factor: "2.27x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.258, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.163, factor: "5.39x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.294, factor: "2.99x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.879, factor: "1.00x", class: "red", winner: false }
         ],
         "nbody": [
-            { name: "clx", time: 0.119, factor: "1.84x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.067, factor: "3.24x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.219, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.152, factor: "12.28x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.225, factor: "8.29x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 1.864, factor: "1.00x", class: "red", winner: false }
         ],
         "pi": [
-            { name: "clx", time: 0.112, factor: "3.00x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.206, factor: "1.62x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.334, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.185, factor: "2.64x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.307, factor: "1.59x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.488, factor: "1.00x", class: "red", winner: false }
         ],
         "ray": [
-            { name: "clx", time: 0.329, factor: "1.29x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.109, factor: "3.89x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.424, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.281, factor: "1.61x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.144, factor: "3.12x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.450, factor: "1.00x", class: "red", winner: false }
         ],
         "realworld": [
-            { name: "clx", time: 1.430, factor: "0.53x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.334, factor: "2.26x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.754, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.637, factor: "1.18x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.368, factor: "2.04x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.750, factor: "1.00x", class: "red", winner: false }
         ],
         "regexdna": [
-            { name: "clx", time: 0.086, factor: "1.04x", class: "accent", winner: true },
-            { name: "LuaJIT", time: 0.087, factor: "1.03x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.089, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.150, factor: "1.07x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.155, factor: "1.03x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.160, factor: "1.00x", class: "red", winner: false }
         ],
         "sieve": [
-            { name: "clx", time: 0.228, factor: "1.44x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.190, factor: "1.73x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.329, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.256, factor: "1.41x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.227, factor: "1.58x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.360, factor: "1.00x", class: "red", winner: false }
         ],
         "skynet": [
-            { name: "clx", time: 0.308, factor: "4.36x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.202, factor: "6.65x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 1.341, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.333, factor: "4.09x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.241, factor: "5.66x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 1.364, factor: "1.00x", class: "red", winner: false }
         ],
         "spectralnorm": [
-            { name: "clx", time: 0.114, factor: "2.88x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.055, factor: "5.94x", class: "yellow", winner: true },
-            { name: "Lua 5.5", time: 0.329, factor: "1.00x", class: "red", winner: false }
+            { name: "clx", time: 0.164, factor: "6.05x", class: "accent", winner: false },
+            { name: "LuaJIT", time: 0.123, factor: "8.05x", class: "yellow", winner: true },
+            { name: "Lua 5.5", time: 0.991, factor: "1.00x", class: "red", winner: false }
         ],
         "warmup": [
-            { name: "clx", time: 0.044, factor: "0.98x", class: "accent", winner: false },
-            { name: "LuaJIT", time: 0.045, factor: "0.96x", class: "yellow", winner: false },
-            { name: "Lua 5.5", time: 0.043, factor: "1.00x", class: "red", winner: true }
+            { name: "clx", time: 0.081, factor: "1.01x", class: "accent", winner: true },
+            { name: "LuaJIT", time: 0.086, factor: "0.96x", class: "yellow", winner: false },
+            { name: "Lua 5.5", time: 0.082, factor: "1.00x", class: "red", winner: false }
         ]
         }
     };
@@ -4117,6 +4128,7 @@ std::string s = std::format(<span class="str">"{}"</span>, t);      <span class=
         "json": "Encodes 8 000 heterogeneous Lua tables to a JSON-like string using a recursive encoder. Stresses string concatenation, <code>type()</code> dispatch, and recursive function calls.",
         "knucleotide": "Counts k-mer frequencies in a DNA strand using Lua tables as hash maps. Stresses string hashing, table insertion, and iteration.",
         "life": "Simulates 300 generations of Conway's Game of Life on a 40&times;20 grid using nested table access. Exercises two-dimensional array traversal and integer conditionals.",
+        "lorem": "Matches words, letters, tokens and punctuation in a 2 MB Lorem Ipsum text with <code>gmatch</code>, <code>gsub</code> and <code>string.find</code>. Measures Lua pattern matching and string scanning.",
         "mandelbrot": "Iterates the Mandelbrot recurrence over a 2D grid and writes a PBM bitmap to stdout. Stresses loop optimisation and float-to-int conversion.",
         "nbody": "Simulates a small planetary system using Newtonian gravity. Heavy floating-point arithmetic on a fixed set of named fields; exercises struct-like table access and numeric type propagation.",
         "pi": "Estimates &pi; by testing whether random points fall inside the unit circle using a deterministic LCG. Pure integer and float arithmetic in a tight loop.",
@@ -4132,9 +4144,18 @@ std::string s = std::format(<span class="str">"{}"</span>, t);      <span class=
     function updateBenchmarkTable(id) {
         const platform = document.getElementById('bench-platform')?.value || 'linux';
         const platformData = benchmarkData[platform] || benchmarkData.linux;
-        const data = platformData[id] || platformData.fib;
+        const data = platformData[id] || null;
         const tbody = document.getElementById('bench-body');
         if (!tbody) return;
+
+        if (!data) {
+            tbody.innerHTML = '<tr><td colspan="4" style="color: var(--text-dim)">Not measured on this platform yet.</td></tr>';
+            const emptyDesc = document.getElementById('bench-desc');
+            if (emptyDesc) emptyDesc.innerHTML = benchmarkDescriptions[id] || '';
+            const emptyNote = document.getElementById('bench-env-note');
+            if (emptyNote) emptyNote.innerHTML = '<br>' + (platformNotes[platform] || '');
+            return;
+        }
 
         const times = data.map(d => d.time).filter(t => typeof t === 'number');
         const maxTime = times.length ? Math.max(...times) : 1;
