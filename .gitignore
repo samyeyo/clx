@@ -5,3 +5,6 @@ build/
 *.so
 *.lib
 *.dll
+*.obj
+*.pdb
+*.ilk
