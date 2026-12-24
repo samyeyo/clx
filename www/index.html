@@ -3728,9 +3728,9 @@ std::string s = std::format(<span class="str">"{}"</span>, t);      <span class=
      // Per-platform benchmark datasets. The speedup factor is always relative
     // to Lua 5.5 measured on the same platform.
     const platformNotes = {
-        linux: 'Intel® Core™ Ultra 5 125U CPU @ 4.30GHz · Linux (Ubuntu 24.04.5 under WSL2) · GCC 15.2.0 · clx --fast (AVX2) · hyperfine · 10-run average · lower time is better',
+        linux: 'Intel® Core™ Ultra 5 125U CPU @ 4.30GHz · Linux (Ubuntu 24.04.5) · GCC 15.2.0 · clx --fast (AVX2) · hyperfine · 10-run average · lower time is better',
         arm64: 'Apple A18 Pro · macOS 26.6.2 (ARM64) · Apple clang 21.0.0 · clx --fast · hyperfine · 10-run average · lower time is better',
-        win64: 'Intel® Core™ Ultra 5 125U CPU @ 4.30GHz · Windows 11 · MSVC 19.50.35717 · clx --fast (SSE2) · benchmarks\\run.bat · 10-run average · lower time is better'
+        win64: 'Intel® Core™ Ultra 5 125U CPU @ 4.30GHz · Windows 11 · MSVC 19.50.35717 · clx --fast (AVX2) · benchmarks\\run.bat · 10-run average · lower time is better'
     };
 
     const benchmarkData = {
