@@ -10,6 +10,7 @@
 #include <cctype>
 #include <charconv>
 #include <cerrno>
+#include <clocale>
 #include <cmath>
 #include <csetjmp>
 #include <cstdint>
@@ -132,6 +133,16 @@ void clx_coro_init(CoroutineContext *ctx, void *stack_top, void *entry);
 #endif
 
 #include "clx_simd.h"
+
+#if defined(_MSC_VER)
+#if defined(CLX_HAS_SSE2)
+#define clx_prefetch(p, rw, loc) _mm_prefetch(reinterpret_cast<const char *>(p), _MM_HINT_T0)
+#else
+#define clx_prefetch(p, rw, loc) ((void)0)
+#endif
+#else
+#define clx_prefetch(p, rw, loc) __builtin_prefetch(p, rw, loc)
+#endif
 
 //------------------ clx_copy_bytes: exact short byte copy without a libc memcpy call
 static CLX_INLINE_HOT void clx_copy_bytes(char *d, const char *s, size_t n) {
