@@ -5681,6 +5681,23 @@ MultiValue str_pack(LState *, const LValue *, size_t);
 MultiValue str_packsize(LState *, const LValue *, size_t);
 MultiValue str_unpack(LState *, const LValue *, size_t);
 
+//------------------ str_sub_fast: extract a positive in-range three-argument slice inline, else fall back to str_sub
+CLX_INLINE_HOT MultiValue str_sub_fast(LState *L, const LValue *args, size_t count, const CallSite *cs) {
+    if (count == 3 && args[0].type == ValueType::String
+        && (args[1].type == ValueType::Int64 || args[1].type == ValueType::Double)
+        && (args[2].type == ValueType::Int64 || args[2].type == ValueType::Double)) {
+        int64_t start_i = 0;
+        int64_t end_i = 0;
+        if (to_integer(args[1], start_i) && to_integer(args[2], end_i)
+            && start_i >= 1 && end_i >= start_i && static_cast<size_t>(end_i) <= args[0].string_len()) {
+            RootRange rr(L, const_cast<LValue *>(args), count);
+            return MultiValue(make_string_pooled(L, args[0].as_string() + static_cast<size_t>(start_i) - 1,
+                static_cast<size_t>(end_i - start_i + 1)));
+        }
+    }
+    return call_cfunc_rooted(L, str_sub, args, count, cs);
+}
+
 //------------------ array_key: the array slot a numeric key addresses, or 0 when it is not a positive integer
 CLX_INLINE_HOT size_t array_key(double n) {
     if (!(n >= 1.0) || n >= 9007199254740992.0)

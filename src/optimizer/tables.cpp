@@ -1971,50 +1971,93 @@ void pass_table_fields(const ASTContext &ctx, AnalysisState &state, PassScratch 
         const auto &zi_rn = ctx.nodes[zi_st].as.return_stmt;
         return zi_rn.value_count == 1 && zi_zero_lit(ctx.block_statements[zi_rn.first_value]);
     };
-    for (uint32_t zi_li = 0; zi_li < ctx.nodes.size(); ++zi_li) {
-        const auto &node = ctx.nodes[zi_li];
-        if (node.type != NodeType::LocalDecl)
-            continue;
-        if (node.as.local_decl.ident_count != 1 || node.as.local_decl.value_count != 1)
-            continue;
-        uint32_t id_idx = ctx.block_statements[node.as.local_decl.first_ident];
-        uint32_t val_idx = ctx.block_statements[node.as.local_decl.first_value];
-        if (id_idx >= ctx.nodes.size() || ctx.nodes[id_idx].type != NodeType::Identifier)
-            continue;
+    auto zi_setmetatable_zero = [&](uint32_t val_idx) -> bool {
         if (val_idx >= ctx.nodes.size() || ctx.nodes[val_idx].type != NodeType::CallExpression)
-            continue;
+            return false;
         const auto &vc = ctx.nodes[val_idx];
         if (vc.as.call_expr.arg_count != 2)
-            continue;
+            return false;
         uint32_t zi_tgt = vc.as.call_expr.target;
         if (zi_tgt >= ctx.nodes.size() || ctx.nodes[zi_tgt].type != NodeType::Identifier
             || !ctx.nodes[zi_tgt].as.ident.is_global)
-            continue;
+            return false;
         std::string_view zi_fn(ctx.nodes[zi_tgt].as.ident.name, ctx.nodes[zi_tgt].as.ident.length);
         if (zi_fn != "setmetatable")
-            continue;
+            return false;
         uint32_t zi_a0 = ctx.block_statements[vc.as.call_expr.first_arg];
         uint32_t zi_a1 = ctx.block_statements[vc.as.call_expr.first_arg + 1];
         if (zi_a0 >= ctx.nodes.size() || ctx.nodes[zi_a0].type != NodeType::TableConstructor)
-            continue;
+            return false;
         if (zi_a1 >= ctx.nodes.size() || ctx.nodes[zi_a1].type != NodeType::TableConstructor)
-            continue;
+            return false;
         const auto &zi_mt = ctx.nodes[zi_a1].as.table_cons;
         if (zi_mt.count != 1)
-            continue;
+            return false;
         uint32_t zi_k = ctx.block_statements[zi_mt.first_item];
         if (zi_k >= ctx.nodes.size() || ctx.nodes[zi_k].type != NodeType::String)
-            continue;
+            return false;
         std::string_view zi_key(ctx.nodes[zi_k].as.string.text, ctx.nodes[zi_k].as.string.length);
         if (zi_key != "__index")
+            return false;
+        return zi_index_zero(ctx.block_statements[zi_mt.first_item + 1]);
+    };
+    for (uint32_t zi_li = 0; zi_li < ctx.nodes.size(); ++zi_li) {
+        const auto &node = ctx.nodes[zi_li];
+        if (node.type != NodeType::LocalDecl || node.as.local_decl.ident_count != 1)
             continue;
-        if (!zi_index_zero(ctx.block_statements[zi_mt.first_item + 1]))
+        uint32_t id_idx = ctx.block_statements[node.as.local_decl.first_ident];
+        if (id_idx >= ctx.nodes.size() || ctx.nodes[id_idx].type != NodeType::Identifier)
             continue;
         std::string_view zi_nm(ctx.nodes[id_idx].as.ident.name, ctx.nodes[id_idx].as.ident.length);
         uint32_t zi_own = owner_of_node(state, zi_li);
+        uint32_t zi_init_target = id_idx;
+        if (node.as.local_decl.value_count == 1) {
+            if (!zi_setmetatable_zero(ctx.block_statements[node.as.local_decl.first_value]))
+                continue;
+        } else if (node.as.local_decl.value_count == 0) {
+            uint32_t zi_decls = 0;
+            for (uint32_t zi_d = 0; zi_d < ctx.nodes.size(); ++zi_d) {
+                if (ctx.nodes[zi_d].type != NodeType::LocalDecl || owner_of_node(state, zi_d) != zi_own)
+                    continue;
+                for (uint32_t zi_di = 0; zi_di < ctx.nodes[zi_d].as.local_decl.ident_count; ++zi_di) {
+                    uint32_t zi_id = ctx.block_statements[ctx.nodes[zi_d].as.local_decl.first_ident + zi_di];
+                    if (zi_id < ctx.nodes.size() && ctx.nodes[zi_id].type == NodeType::Identifier
+                        && std::string_view(ctx.nodes[zi_id].as.ident.name, ctx.nodes[zi_id].as.ident.length) == zi_nm)
+                        ++zi_decls;
+                }
+            }
+            if (zi_decls != 1)
+                continue;
+            uint32_t zi_assigns = 0;
+            bool zi_assign_ok = true;
+            uint32_t zi_assign_target = 0xFFFFFFFF;
+            for (uint32_t zi_a = 0; zi_a < ctx.nodes.size(); ++zi_a) {
+                if (ctx.nodes[zi_a].type != NodeType::Assignment || owner_of_node(state, zi_a) != zi_own)
+                    continue;
+                const auto &zi_as = ctx.nodes[zi_a].as.assign;
+                for (uint32_t zi_t = 0; zi_t < zi_as.target_count; ++zi_t) {
+                    uint32_t zi_tg = ctx.block_statements[zi_as.first_target + zi_t];
+                    if (zi_tg >= ctx.nodes.size() || ctx.nodes[zi_tg].type != NodeType::Identifier
+                        || ctx.nodes[zi_tg].as.ident.is_global
+                        || std::string_view(ctx.nodes[zi_tg].as.ident.name, ctx.nodes[zi_tg].as.ident.length) != zi_nm)
+                        continue;
+                    ++zi_assigns;
+                    if (zi_as.target_count == 1 && zi_as.value_count == 1
+                        && zi_setmetatable_zero(ctx.block_statements[zi_as.first_value]))
+                        zi_assign_target = zi_tg;
+                    else
+                        zi_assign_ok = false;
+                }
+            }
+            if (!zi_assign_ok || zi_assigns != 1 || zi_assign_target == 0xFFFFFFFF)
+                continue;
+            zi_init_target = zi_assign_target;
+        } else {
+            continue;
+        }
         bool zi_escapes = false;
         for (uint32_t zi_u = 0; zi_u < ctx.nodes.size() && !zi_escapes; ++zi_u) {
-            if (ctx.nodes[zi_u].type != NodeType::Identifier || zi_u == id_idx)
+            if (ctx.nodes[zi_u].type != NodeType::Identifier || zi_u == id_idx || zi_u == zi_init_target)
                 continue;
             if (std::string_view(ctx.nodes[zi_u].as.ident.name, ctx.nodes[zi_u].as.ident.length) != zi_nm)
                 continue;

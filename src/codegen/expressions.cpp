@@ -1261,6 +1261,7 @@ void CodeEmitter::emitCallExpression(const ASTNode &node, uint32_t node_idx) {
             }
             bool _sub1 = false;
             bool _subvar = false;
+            bool _subrange = false;
             int64_t _subi = 0;
             if (!is_method_call && node.as.call_expr.arg_count >= 3 && node.as.call_expr.target < ctx.nodes.size()
                 && ctx.nodes[node.as.call_expr.target].type == NodeType::TableAccess
@@ -1272,6 +1273,7 @@ void CodeEmitter::emitCallExpression(const ASTNode &node, uint32_t node_idx) {
                     && ctx.nodes[_stk].type == NodeType::String && ctx.nodes[_stt].as.ident.is_global
                     && std::string_view(ctx.nodes[_stt].as.ident.name, ctx.nodes[_stt].as.ident.length) == "string"
                     && std::string_view(ctx.nodes[_stk].as.string.text, ctx.nodes[_stk].as.string.length) == "sub") {
+                    _subrange = (node.as.call_expr.arg_count == 3);
                     uint32_t _snid = ctx.block_statements[node.as.call_expr.first_arg + 1];
                     uint32_t _enid = ctx.block_statements[node.as.call_expr.first_arg + 2];
                     if (_snid < ctx.nodes.size() && _enid < ctx.nodes.size()) {
@@ -1326,6 +1328,8 @@ void CodeEmitter::emitCallExpression(const ASTNode &node, uint32_t node_idx) {
                     << node.as.call_expr.arg_count << ", " << _cs << ");\n";
                 out << "    }\n";
                 out << "    _fr.restore(_ssaved);\n";
+            } else if (_subrange) {
+                out << "    clx::MultiValue _main_ret = clx::str_sub_fast(L, args, 3, " << _cs << ");\n";
             } else if (is_direct) {
                 std::string _gc_impl = impl_call(fname);
                 emit_gc_self(out, state, fname, _gc_impl);
