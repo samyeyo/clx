@@ -545,10 +545,10 @@ LValue LState::create_table(size_t asize, size_t hsize) {
             pool->pop_back();
             if (!pool->empty()) {
                 const LTable *nf = pool->back();
-                __builtin_prefetch(reinterpret_cast<const char *>(nf), 1, 3);
-                __builtin_prefetch(reinterpret_cast<const char *>(nf) + 64, 1, 3);
-                __builtin_prefetch(reinterpret_cast<const char *>(nf) + 128, 1, 3);
-                __builtin_prefetch(reinterpret_cast<const char *>(nf) + 192, 1, 3);
+                clx_prefetch(reinterpret_cast<const char *>(nf), 1, 3);
+                clx_prefetch(reinterpret_cast<const char *>(nf) + 64, 1, 3);
+                clx_prefetch(reinterpret_cast<const char *>(nf) + 128, 1, 3);
+                clx_prefetch(reinterpret_cast<const char *>(nf) + 192, 1, 3);
             }
             const uint8_t prev_age = rt->age;
             const uint16_t prev_flags = rt->flags;
@@ -616,10 +616,10 @@ create_table_generic:
         pool->pop_back();
         if (!pool->empty()) {
             const LTable *nf = pool->back();
-            __builtin_prefetch(reinterpret_cast<const char *>(nf), 1, 3);
-            __builtin_prefetch(reinterpret_cast<const char *>(nf) + 64, 1, 3);
-            __builtin_prefetch(reinterpret_cast<const char *>(nf) + 128, 1, 3);
-            __builtin_prefetch(reinterpret_cast<const char *>(nf) + 192, 1, 3);
+            clx_prefetch(reinterpret_cast<const char *>(nf), 1, 3);
+            clx_prefetch(reinterpret_cast<const char *>(nf) + 64, 1, 3);
+            clx_prefetch(reinterpret_cast<const char *>(nf) + 128, 1, 3);
+            clx_prefetch(reinterpret_cast<const char *>(nf) + 192, 1, 3);
         }
         //------------------ a recycled table must not still pin a VM table it was copied from
         const uint16_t prev_flags_g = t->flags;
@@ -766,7 +766,7 @@ clx::LValue clx::LState::create_native_closure(
         f = free_functions;
         free_functions = static_cast<LCFunction *>(free_functions->next);
         if (free_functions)
-            __builtin_prefetch(free_functions, 1, 3);
+            clx_prefetch(free_functions, 1, 3);
         f->env = _G;
         f->marked = 0;
         f->gc_cells.clear();

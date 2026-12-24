@@ -372,7 +372,7 @@ static bool gc_trace_table_young(LState *L, LTable *t, LState::GCStack &wl) {
         if (i + 8 < asz) {
             ValueType nt = t->array_types[i + 8];
             if (is_gc_obj_tag(nt))
-                __builtin_prefetch(reinterpret_cast<const void *>(t->array[i + 8].payload.u64), 0, 2);
+                clx_prefetch(reinterpret_cast<const void *>(t->array[i + 8].payload.u64), 0, 2);
         }
         ValueType ty = t->array_types[i];
         if (ty == Nil || (wm & 2))
@@ -985,8 +985,8 @@ void LState::gc_minor() {
         //------------------ read the chain link once up front: disposal overwrites it on the free-list push; prefetch the next object so its header load overlaps this object's sweep work
         LHeader *next_obj = o->next;
         if (next_obj) {
-            __builtin_prefetch(reinterpret_cast<const char *>(next_obj), 0, 3);
-            __builtin_prefetch(reinterpret_cast<const char *>(next_obj) + 64, 0, 3);
+            clx_prefetch(reinterpret_cast<const char *>(next_obj), 0, 3);
+            clx_prefetch(reinterpret_cast<const char *>(next_obj) + 64, 0, 3);
         }
         if (o->flags & LFLAG_FINALIZABLE) {
             *link = next_obj;

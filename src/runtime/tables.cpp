@@ -153,7 +153,7 @@ LTableExt *tbl_alloc_ext_slow(size_t hash_capacity) {
         ex = L->free_exts;
         L->free_exts = ex->free_next;
         if (L->free_exts)
-            __builtin_prefetch(L->free_exts, 1, 3);
+            clx_prefetch(L->free_exts, 1, 3);
     } else {
         ex = new LTableExt();
     }
